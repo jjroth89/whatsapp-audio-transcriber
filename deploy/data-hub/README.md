@@ -3,12 +3,12 @@
 Canonical architecture, onboarding, API, and Hermes integration docs live in
 [`jjroth89/micelio-ai-stack/docs/data-hub`](https://github.com/jjroth89/micelio-ai-stack/tree/084759375c1b415ff23e6ca94f5804fd1be78b7f/docs/data-hub).
 
-## Package & CLI Quickstart (`wat-sync`)
+## Minimal Client Install & Quickstart (`wat-sync`)
 
-Install the WAT producer package with the `wat-sync` entrypoint (`whatsapp-transcribe` standalone CLI remains unchanged):
+For read-only consumers (e.g. granted Hermes profiles), install only the lightweight package dependencies with zero ML/GPU or server extras:
 
 ```bash
-pip install -e .
+pip install --no-deps -e .
 wat-sync --help
 ```
 
@@ -22,20 +22,20 @@ Supported `wat-sync` commands:
 
 1. Check remote revision:
    `wat-sync head --conversation UUID [--json]`
-2. Safe local ZIP or directory update (never uploads originals, refuses to overwrite mismatched work-dir state, never sends automatic ack):
+2. Read-only verified delta retrieval:
+   - `wat-sync fetch --conversation UUID --base REV [--target TARGET] --json-out delta.json --markdown-out delta.md`
+   - `wat-sync fetch-pages --conversation UUID --base REV [--target TARGET] [--page-size 1000] --out-dir DIR`
+3. Safe local ZIP or directory update (never uploads originals, refuses to overwrite mismatched work-dir state, never sends automatic ack):
    `wat-sync update --conversation UUID --source EXPORT.zip --work-dir ./sync-work [--ocr] [--stt-model-dir PATH]`
-3. Resume an interrupted or unconfirmed `update` run cleanly without losing `request_key`:
+4. Resume an interrupted or unconfirmed `update` run cleanly without losing `request_key`, saved processing options, or pinned delta range:
    `wat-sync update --conversation UUID --work-dir ./sync-work --resume`
-4. Low-level explicit workflow (preserved):
+5. Low-level explicit workflow (preserved):
    - `wat-sync prepare --conversation UUID --base REV --chat _chat.txt [--media-dir MEDIA] --out pending.json`
    - `wat-sync submit --pending pending.json --receipt receipt.json`
    - `wat-sync extract --pending pending.json --media-dir MEDIA --stage-dir STAGE [--stt-model-dir MODEL] [--ocr]`
-   - `wat-sync fetch --conversation UUID --base REV [--target TARGET] --json-out delta.json --markdown-out delta.md`
-   - `wat-sync fetch-pages --conversation UUID --base REV [--target TARGET] [--page-size 1000] --out-dir DIR`
 
-## Service Deployment (`compose.yml` + `compose.origin.yml`)
+## Shared PostgreSQL Role Isolation & Deployment (`compose.yml` + `compose.origin.yml`)
 
-- **Database:** PostgreSQL 16 (`conversation_sync`, owner `conversation_owner`, restricted role `conversation_app` created `NOLOGIN`). Never published on host ports; internal network `data_hub_internal` only.
-- **API:** Non-root (`10001:10001`), read-only filesystem, configured via `MAS_DATA_HUB_DATABASE_DSN`, `MAS_DATA_HUB_DB_SCHEMA=conversation_sync`, and `MAS_DATA_HUB_GRANTS_JSON`.
-- **Origin Tunnel Alias:** Compose with `-f compose.yml -f compose.origin.yml` using `MAS_DATA_HUB_ORIGIN_NETWORK` and `MAS_DATA_HUB_API_ALIAS` (`mas-data-hub-api` default) so the private alias survives container replacement.
-- **Legacy Cutover Migration:** Back up any prior synthetic DB via protected `pg_dump`, restore it into staging schema `wat_evidence` inside `conversation_sync`, and apply `migrate_legacy_wat_evidence.sql`. Never rename or drop the old DB or volume in place.
+- **Operator-Only Cluster Admin vs Per-Project Roles:** `POSTGRES_USER=data_hub_admin` (`MAS_DATA_HUB_ADMIN_PASSWORD`) is reserved strictly for operator administration and provisioning. `bootstrap-db.sh` revokes `PUBLIC` `CONNECT`/`TEMPORARY` across `postgres`, `template1`, and project DBs, and provisions dedicated non-superuser roles (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`): `conversation_owner` (owns `conversation_sync` DB/schema) and `conversation_app` (`NOLOGIN` runtime role enabled via protected operator secret injection). Future onboarded MAS projects must receive their own distinct `<project>_owner`, `<project>_app`, and logical DB.
+- **Zero Public Ports & Persistent Origin Alias:** Compose with `-f compose.yml -f compose.origin.yml` using `MAS_DATA_HUB_ORIGIN_NETWORK` and `MAS_DATA_HUB_API_ALIAS` (`mas-data-hub-api` default) so the private alias survives container replacement while keeping `db` strictly on `data_hub_internal`.
+- **Legacy Cutover Migration (Operator Dump Acceptance Mandatory):** Synthetic CI verifies `migrate_legacy_wat_evidence.sql` against the verbatim `9fa71b58` schema, bidirectional `EXCEPT ALL` payload parity across all 14 tables, and `PUBLIC` isolation. Operator acceptance against the actual protected legacy `pg_dump` remains mandatory before retiring any legacy route: never rename or drop the old DB/volume; restore with `pg_restore --no-owner --no-privileges --role=conversation_owner -U data_hub_admin -d conversation_sync legacy.dump` and run `migrate_legacy_wat_evidence.sql`.

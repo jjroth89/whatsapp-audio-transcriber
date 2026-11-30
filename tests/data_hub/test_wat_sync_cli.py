@@ -12,19 +12,25 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
-from tests.data_hub.test_conversation_sync_service import CID, OTHER, Oracle
+from tests.data_hub.test_conversation_sync_service import CID, OTHER, Oracle, proposal
+from tests.data_hub.test_native_extraction import key as extraction_key, native_pdf
 from whatsapp_transcriber.data_hub.cli import main as wat_sync_main
 from whatsapp_transcriber.data_hub.client import Client, write_once
 from whatsapp_transcriber.data_hub.delta_artifact import validate_delta
+from whatsapp_transcriber.data_hub.native_extraction import normalize_native
 from whatsapp_transcriber.data_hub.postgres_journal import canonical, digest
 
 try:
-    from tests.data_hub.test_native_extraction import FixtureProcessors, HAS_API, live_server
+    from fastapi.testclient import TestClient  # noqa: F401
+    HAS_API = True
 except ImportError:
     HAS_API = False
 
 
 class _PagedOracle(Oracle):
+    def cache_lookup(self, cid, key_sha256):
+        return self.ledger(cid).cache_lookup(key_sha256)
+
     def delta_page(self, cid, base, target=None, after_sequence=0, limit=1000):
         full = self.delta(cid, base, target)
         body = json.loads(full["body"])
@@ -67,6 +73,31 @@ class _TestClientProxy(Client):
         if resp.status_code != 200:
             raise RuntimeError(f"Data Hub request rejected (HTTP {resp.status_code})")
         return resp.json()
+
+
+class _CountingOcrProcessors:
+    """Deterministic synthetic processor double verifying resume never double-computes."""
+
+    def __init__(self, compute_log, *, fail_after_first_compute=False, **kwargs):
+        self.kwargs = kwargs
+        self.compute_log = compute_log
+        self.fail_after_first_compute = fail_after_first_compute
+
+    def key_for(self, cid, row):
+        if row["attachment_type"] in ("document", "image"):
+            return extraction_key(
+                cid,
+                row["attachment_sha256"],
+                "ocr",
+                settings={"lang": self.kwargs["language"], "prompt": self.kwargs["prompt"]},
+            )
+        return None
+
+    def compute(self, k, path):
+        self.compute_log.append((k["content_sha256"], self.kwargs["language"], self.kwargs["prompt"]))
+        if self.fail_after_first_compute:
+            raise AssertionError("compute should have been reused from stage or cache")
+        return normalize_native("ocr", native_pdf(partial=False))
 
 
 @unittest.skipUnless(HAS_API, "FastAPI/httpx service test dependencies not installed")
@@ -132,6 +163,14 @@ class WatSyncCliTests(unittest.TestCase):
             self.assertEqual(len(validate_delta(delta_json, CID, 0, 1)["events"]), 2)
             self.assertNotIn("binary-audio-not-uploaded", Path(summary["pending_path"]).read_text("utf-8"))
 
+            # Completed --resume returns verified artifacts idempotently without overwriting.
+            out_done = io.StringIO()
+            with self._env_and_proxy(), contextlib.redirect_stdout(out_done):
+                wat_sync_main(
+                    ["update", "--conversation", CID, "--work-dir", str(work_a), "--resume"]
+                )
+            self.assertEqual(json.loads(out_done.getvalue()), summary)
+
             # Fresh update must refuse non-empty work-dir without overwriting state.
             with self._env_and_proxy(), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as cm:
@@ -140,7 +179,21 @@ class WatSyncCliTests(unittest.TestCase):
                     )
                 self.assertEqual(cm.exception.code, 1)
 
-            # Simulate unknown remote timeout during second folder update: submit raises after pending written.
+            # Pre-commit partial staging state rejected cleanly on --resume.
+            work_partial = root / "work_partial"
+            work_partial.mkdir()
+            (work_partial / "sync-state.json").write_text(
+                canonical({"conversation_id": CID, "status": "staging"}), encoding="utf-8"
+            )
+            partial_err = io.StringIO()
+            with self._env_and_proxy(), contextlib.redirect_stderr(partial_err):
+                with self.assertRaises(SystemExit):
+                    wat_sync_main(
+                        ["update", "--conversation", CID, "--work-dir", str(work_partial), "--resume"]
+                    )
+            self.assertIn("pre-commit staging", partial_err.getvalue())
+
+            # Unknown response during second folder update: submit fails after pending written.
             dir_b = root / "dir_b"
             dir_b.mkdir()
             (dir_b / "_chat.txt").write_text(chat_b, encoding="utf-8")
@@ -158,15 +211,11 @@ class WatSyncCliTests(unittest.TestCase):
             self.assertTrue((work_b / "pending-import.json").is_file())
             self.assertFalse((work_b / "commit-receipt.json").exists())
 
-            # Mismatched conversation or modified source on --resume must fail cleanly.
-            with self._env_and_proxy(), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit):
-                    wat_sync_main(
-                        ["update", "--conversation", OTHER, "--work-dir", str(work_b), "--resume"]
-                    )
-            tampered_dir = root / "tampered"
-            tampered_dir.mkdir()
-            (tampered_dir / "_chat.txt").write_text("01/01/2026, 10:00 - Ana: Outro", encoding="utf-8")
+            # Same transcript with different attachment bytes rejected on --resume --source!
+            tampered_media_dir = root / "tampered_media"
+            tampered_media_dir.mkdir()
+            (tampered_media_dir / "_chat.txt").write_text(chat_b, encoding="utf-8")
+            (tampered_media_dir / "PTT-1.opus").write_bytes(b"MODIFIED-ATTACHMENT-BYTES")
             with self._env_and_proxy(), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     wat_sync_main(
@@ -175,18 +224,25 @@ class WatSyncCliTests(unittest.TestCase):
                             "--conversation",
                             CID,
                             "--source",
-                            str(tampered_dir),
+                            str(tampered_media_dir),
                             "--work-dir",
                             str(work_b),
                             "--resume",
                         ]
                     )
 
-            # Valid --resume completes with exact preserved request_key and delta 1->2.
+            # Mismatched conversation rejected on --resume.
+            with self._env_and_proxy(), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    wat_sync_main(
+                        ["update", "--conversation", OTHER, "--work-dir", str(work_b), "--resume"]
+                    )
+
+            # Bare --resume completes cleanly without re-specifying source.
             resumed_out = io.StringIO()
             with self._env_and_proxy(), contextlib.redirect_stdout(resumed_out):
                 wat_sync_main(
-                    ["update", "--conversation", CID, "--source", str(dir_b), "--work-dir", str(work_b), "--resume"]
+                    ["update", "--conversation", CID, "--work-dir", str(work_b), "--resume"]
                 )
             resumed = json.loads(resumed_out.getvalue())
             self.assertEqual(resumed["head_before"], 1)
@@ -195,6 +251,108 @@ class WatSyncCliTests(unittest.TestCase):
             self.assertEqual(resumed["match_count"], 2)
             self.assertEqual(resumed["delta"]["base"], 1)
             self.assertEqual(resumed["delta"]["target"], 2)
+
+    def test_bare_resume_preserves_ocr_prompt_and_pins_delta_across_concurrent_writer(self):
+        chat_ocr = "01/01/2026, 10:00 - Ana: Doc.pdf (arquivo anexado)\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            (src / "_chat.txt").write_text(chat_ocr, encoding="utf-8")
+            (src / "Doc.pdf").write_bytes(b"%PDF-1.4 synthetic-doc")
+            prompt_file = root / "vocab_prompt.txt"
+            prompt_file.write_text("Métrica Edificações\n", encoding="utf-8")
+            wrong_prompt = root / "wrong_prompt.txt"
+            wrong_prompt.write_text("Outro\n", encoding="utf-8")
+            work = root / "work_ocr"
+
+            compute_log = []
+
+            def proc_factory(**kw):
+                return _CountingOcrProcessors(compute_log, **kw)
+
+            # Step 1: Interrupt right after local compute/stage commit fails on network during enrich!
+            proxy = _TestClientProxy(self.tc, self.writer_token)
+            with patch("whatsapp_transcriber.data_hub.client.Client.from_env", return_value=proxy):
+                with patch(
+                    "whatsapp_transcriber.data_hub.local_extract.NativeProcessors",
+                    side_effect=proc_factory,
+                ):
+                    with patch.object(proxy, "enrich", side_effect=RuntimeError("enrich timeout")):
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            with self.assertRaises(SystemExit):
+                                wat_sync_main(
+                                    [
+                                        "update",
+                                        "--conversation",
+                                        CID,
+                                        "--source",
+                                        str(src),
+                                        "--work-dir",
+                                        str(work),
+                                        "--ocr",
+                                        "--language",
+                                        "en",
+                                        "--prompt-file",
+                                        str(prompt_file),
+                                    ]
+                                )
+            self.assertEqual(len(compute_log), 1)
+            self.assertEqual(compute_log[0][1:], ("en", "Métrica Edificações\n"))
+
+            # Mismatched explicit overrides on --resume must fail before touching server.
+            for extra_args in (
+                ["--language", "pt"],
+                ["--skip-delta"],
+                ["--prompt-file", str(wrong_prompt)],
+                ["--delta-base", "1"],
+            ):
+                with self._env_and_proxy(), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        wat_sync_main(
+                            ["update", "--conversation", CID, "--work-dir", str(work), "--resume", *extra_args]
+                        )
+
+            # Step 2: Bare --resume completes extraction reusing staged pending (NO duplicate compute!),
+            # pins delta (0->2), and simulate interrupted delta fetch right after pinning!
+            def strict_proc_factory(**kw):
+                return _CountingOcrProcessors(compute_log, fail_after_first_compute=True, **kw)
+
+            proxy2 = _TestClientProxy(self.tc, self.writer_token)
+            with patch("whatsapp_transcriber.data_hub.client.Client.from_env", return_value=proxy2):
+                with patch(
+                    "whatsapp_transcriber.data_hub.local_extract.NativeProcessors",
+                    side_effect=strict_proc_factory,
+                ):
+                    with patch.object(proxy2, "delta", side_effect=RuntimeError("delta timeout")):
+                        with patch.object(proxy2, "fetch_pages", side_effect=RuntimeError("pages timeout")):
+                            with contextlib.redirect_stderr(io.StringIO()):
+                                with self.assertRaises(SystemExit):
+                                    wat_sync_main(
+                                        ["update", "--conversation", CID, "--work-dir", str(work), "--resume"]
+                                    )
+            self.assertEqual(len(compute_log), 1)
+            state_pinned = json.loads((work / "sync-state.json").read_text("utf-8"))
+            self.assertEqual(state_pinned["status"], "extracted")
+            self.assertEqual((state_pinned["pinned_delta_base"], state_pinned["pinned_delta_target"]), (0, 2))
+
+            # Concurrent writer advances remote head from 2 -> 3 BEFORE final resume!
+            self.oracle.apply(
+                CID,
+                proposal("01/01/2026, 10:05 - Ana: Concurrent remote message", 2, "concurrent-1"),
+            )
+            self.assertEqual(self.oracle.head(CID), 3)
+
+            # Final bare --resume must return pinned range 0->2 (NOT shifted to 0->3!) and no duplicate compute.
+            final_out = io.StringIO()
+            with self._env_and_proxy(), contextlib.redirect_stdout(final_out):
+                wat_sync_main(["update", "--conversation", CID, "--work-dir", str(work), "--resume"])
+            summary = json.loads(final_out.getvalue())
+            self.assertEqual(summary["current_revision"], 2)
+            self.assertEqual((summary["delta"]["base"], summary["delta"]["target"]), (0, 2))
+            self.assertEqual(summary["extraction"]["resumed"], 1)
+            self.assertEqual(summary["extraction"]["computed"], 0)
+            self.assertEqual(len(compute_log), 1)
 
     def test_low_level_cli_commands_and_sanitized_errors(self):
         with tempfile.TemporaryDirectory() as td:
@@ -249,7 +407,7 @@ class WatSyncCliTests(unittest.TestCase):
             self.assertTrue((pdir / "range-manifest.json").is_file())
             self.assertFalse(json.loads((pdir / "range-manifest.json").read_text("utf-8"))["acknowledged"])
 
-        # Reader denied on submit; raw secret never leaked in stderr.
+        # Reader denied on submit; raw secret & OS paths never leaked in stderr.
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "pending.json"
             write_once(p, json.dumps({"conversation_id": CID, "operation": {}}))
@@ -260,3 +418,10 @@ class WatSyncCliTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, 1)
             self.assertNotIn(self.reader_token, err.getvalue())
             self.assertIn("wat-sync failed", err.getvalue())
+
+            err_os = io.StringIO()
+            with self._env_and_proxy(), contextlib.redirect_stderr(err_os):
+                with self.assertRaises(SystemExit):
+                    wat_sync_main(["submit", "--pending", str(Path(td) / "nonexistent-secret-dir" / "missing.json"), "--receipt", str(Path(td) / "r2.json")])
+            self.assertNotIn("nonexistent-secret-dir", err_os.getvalue())
+            self.assertEqual(err_os.getvalue().strip(), "wat-sync failed: FileNotFoundError")

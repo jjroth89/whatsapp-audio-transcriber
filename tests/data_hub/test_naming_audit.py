@@ -50,6 +50,9 @@ ACTIVE_SCAN_ROOTS = (
 MIGRATION_ALLOWED_FILES = {
     (ROOT / "deploy" / "data-hub" / "migrate_legacy_wat_evidence.sql").resolve(),
     (ROOT / "deploy" / "data-hub" / "README.md").resolve(),
+    (ROOT / "tests" / "data_hub" / "fixtures" / "legacy_9fa71b58_schema.sql").resolve(),
+    (ROOT / "tests" / "data_hub" / "fixtures" / "seed_legacy_9fa71b58.sql").resolve(),
+    (ROOT / "tests" / "data_hub" / "fixtures" / "verify_legacy_migration.sql").resolve(),
     (ROOT / "tests" / "data_hub" / "test_naming_audit.py").resolve(),
     (ROOT / "tests" / "data_hub" / "test_legacy_migration_sql.py").resolve(),
 }

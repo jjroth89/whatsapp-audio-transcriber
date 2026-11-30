@@ -57,7 +57,51 @@ jobs:
           for image in 'python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016' 'postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a'; do
             docker buildx imagetools inspect --raw "$image" | jq -e '([.manifests[].platform | select(.os=="linux") | .architecture] | (index("amd64")!=null and index("arm64")!=null))'
           done
-      - name: Install isolated package and Data Hub service test dependencies
+      - name: Verify zero-dependency minimal reader install (--no-deps)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wat-nodeps"
+          "$RUNNER_TEMP/wat-nodeps/bin/python" -m pip install --no-deps -e .
+          "$RUNNER_TEMP/wat-nodeps/bin/wat-sync" --help > /dev/null
+          "$RUNNER_TEMP/wat-nodeps/bin/python" - <<'PY'
+          import json, os, subprocess, threading
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from whatsapp_transcriber.data_hub.postgres_journal import canonical, digest
+
+          CID = "12345678-1234-5678-1234-567812345678"
+          BODY = canonical({"schema": "synthetic-delta-r2", "conversation_id": CID, "base_revision": 0, "target_revision": 1, "events": [], "extractions": []})
+          DELTA = {"base": 0, "target": 1, "body": BODY, "sha256": digest(json.loads(BODY))}
+          PAGE_RAW = {"schema": "delta-page-r1", "conversation_id": CID, "base": 0, "target": 1, "after_sequence": 0, "has_more": False, "next_after_sequence": None, "events": [], "extractions": [], "range_sha256": DELTA["sha256"]}
+          PAGE = {**PAGE_RAW, "sha256": digest(PAGE_RAW)}
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def do_GET(self):
+                  payload = PAGE if "after_sequence" in self.path else (DELTA if "/delta" in self.path else {"conversation_id": CID, "revision": 1})
+                  raw = json.dumps(payload).encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(raw)))
+                  self.end_headers()
+                  self.wfile.write(raw)
+
+          srv = HTTPServer(("127.0.0.1", 0), Handler)
+          t = threading.Thread(target=srv.serve_forever, daemon=True)
+          t.start()
+          try:
+              with TemporaryDirectory() as td:
+                  env = {**os.environ, "MAS_DATA_HUB_URL": f"http://127.0.0.1:{srv.server_port}", "MAS_DATA_HUB_TOKEN": "nodeps-reader"}
+                  wat_sync = os.path.join(os.environ["RUNNER_TEMP"], "wat-nodeps", "bin", "wat-sync")
+                  head_out = subprocess.check_output([wat_sync, "head", "--conversation", CID, "--json"], env=env, text=True)
+                  assert json.loads(head_out) == {"conversation_id": CID, "revision": 1}
+                  subprocess.check_call([wat_sync, "fetch", "--conversation", CID, "--base", "0", "--target", "1", "--json-out", f"{td}/d.json", "--markdown-out", f"{td}/d.md"], env=env)
+                  subprocess.check_call([wat_sync, "fetch-pages", "--conversation", CID, "--base", "0", "--target", "1", "--out-dir", f"{td}/pages"], env=env)
+                  assert json.loads(Path(f"{td}/pages/range-manifest.json").read_text())["range_sha256"] == DELTA["sha256"]
+          finally:
+              srv.shutdown()
+          PY
+      - name: Install isolated Data Hub service test dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/wat-test"
           "$RUNNER_TEMP/wat-test/bin/python" -m pip install --no-deps -e .
@@ -72,12 +116,12 @@ jobs:
           sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)
           PY
 
-      - name: Build and verify private Compose deployment (disposable synthetic)
+      - name: Build and verify private Compose deployment, bilateral DB isolation, and legacy pg_dump/pg_restore parity
         shell: bash
         run: |
           set -euo pipefail
           export COMPOSE_PROJECT_NAME=mas_data_hub_ci
-          export MAS_DATA_HUB_POSTGRES_PASSWORD=fixture-owner-only
+          export MAS_DATA_HUB_ADMIN_PASSWORD=fixture-admin-only
           export MAS_DATA_HUB_DATABASE_DSN=postgresql://conversation_app:fixture-app-only@db:5432/conversation_sync
           export MAS_DATA_HUB_ORIGIN_NETWORK=mas_origin_ci_check
           export MAS_DATA_HUB_GRANTS_JSON="$(python3 - <<'PY'
@@ -91,7 +135,22 @@ jobs:
           "${compose[@]}" config --quiet
           docker compose -f deploy/data-hub/compose.yml -f deploy/data-hub/compose.origin.yml config --quiet
           "${compose[@]}" up -d --wait --wait-timeout 90 db
-          "${compose[@]}" exec -T db psql -U conversation_owner -d conversation_sync -v ON_ERROR_STOP=1 -c "ALTER ROLE conversation_app LOGIN PASSWORD 'fixture-app-only'"
+
+          # Verify conversation_owner and conversation_app are strict non-superusers and PUBLIC is revoked on postgres/template1.
+          "${compose[@]}" exec -T db psql -U data_hub_admin -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+              IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('conversation_owner','conversation_app') AND (rolsuper OR rolcreatedb OR rolcreaterole)) THEN
+                  RAISE EXCEPTION 'conversation roles must be NOSUPERUSER/NOCREATEDB/NOCREATEROLE';
+              END IF;
+              IF has_database_privilege('public', 'postgres', 'CONNECT') OR has_database_privilege('public', 'template1', 'CONNECT') THEN
+                  RAISE EXCEPTION 'PUBLIC CONNECT must be revoked on default postgres/template1 databases';
+              END IF;
+          END
+          $$;
+          ALTER ROLE conversation_app LOGIN PASSWORD 'fixture-app-only';
+          SQL
+
           "${compose[@]}" up -d --build --wait --wait-timeout 120 api
           smoke_output="$("${compose[@]}" exec -T api python - < deploy/data-hub/ci_compose_smoke.py)"
           printf '%s\n' "$smoke_output"
@@ -99,12 +158,51 @@ jobs:
           [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
           test -z "$(docker inspect "$("${compose[@]}" ps -q db)" --format '{{range $p, $c := .NetworkSettings.Ports}}{{if $c}}{{$p}}{{end}}{{end}}')"
           test -z "$(docker inspect "$("${compose[@]}" ps -q api)" --format '{{range $p, $c := .NetworkSettings.Ports}}{{if $c}}{{$p}}{{end}}{{end}}')"
-          # Restore into a distinct disposable DB; no schema or data changes to the source.
-          "${compose[@]}" exec -T db pg_dump -U conversation_owner -d conversation_sync -Fc > "$RUNNER_TEMP/data-hub-synthetic.dump"
-          "${compose[@]}" exec -T db createdb -U conversation_owner data_hub_restore
-          "${compose[@]}" exec -T db pg_restore -U conversation_owner -d data_hub_restore --exit-on-error < "$RUNNER_TEMP/data-hub-synthetic.dump"
-          "${compose[@]}" exec -T db psql -U conversation_owner -d data_hub_restore -v ON_ERROR_STOP=1 -c 'REVOKE CONNECT, TEMPORARY ON DATABASE data_hub_restore FROM PUBLIC; GRANT CONNECT ON DATABASE data_hub_restore TO conversation_app;'
+
+          # Bilateral non-WAT probe isolation test on shared Postgres instance.
+          "${compose[@]}" exec -T db psql -U data_hub_admin -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE probe_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          CREATE ROLE probe_app LOGIN PASSWORD 'fixture-probe-only' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+          CREATE DATABASE mas_probe OWNER probe_owner;
+          REVOKE CONNECT, TEMPORARY ON DATABASE mas_probe FROM PUBLIC;
+          GRANT CONNECT ON DATABASE mas_probe TO probe_app;
+          \c mas_probe
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+          CREATE SCHEMA probe_ns AUTHORIZATION probe_owner;
+          REVOKE ALL ON SCHEMA probe_ns FROM PUBLIC;
+          SET ROLE probe_owner;
+          CREATE TABLE probe_ns.probe_item (id int PRIMARY KEY, label text NOT NULL);
+          INSERT INTO probe_ns.probe_item VALUES (1, 'isolated');
+          GRANT USAGE ON SCHEMA probe_ns TO probe_app;
+          GRANT SELECT ON probe_ns.probe_item TO probe_app;
+          RESET ROLE;
+          SQL
+          # probe_app reads its own DB and is denied conversation_sync & postgres; conversation_app is denied mas_probe & postgres.
+          test "$("${compose[@]}" exec -T -e PGPASSWORD=fixture-probe-only db psql -U probe_app -d mas_probe -Atc 'SELECT label FROM probe_ns.probe_item WHERE id=1')" = "isolated"
+          ! "${compose[@]}" exec -T -e PGPASSWORD=fixture-probe-only db psql -U probe_app -d conversation_sync -Atc 'SELECT 1' 2>/dev/null
+          ! "${compose[@]}" exec -T -e PGPASSWORD=fixture-probe-only db psql -U probe_app -d postgres -Atc 'SELECT 1' 2>/dev/null
+          ! "${compose[@]}" exec -T -e PGPASSWORD=fixture-app-only db psql -U conversation_app -d mas_probe -Atc 'SELECT 1' 2>/dev/null
+          ! "${compose[@]}" exec -T -e PGPASSWORD=fixture-app-only db psql -U conversation_app -d postgres -Atc 'SELECT 1' 2>/dev/null
+
+          # Restore into a distinct disposable DB and verify exact digest without writes.
+          "${compose[@]}" exec -T db pg_dump -U data_hub_admin -d conversation_sync -Fc > "$RUNNER_TEMP/data-hub-synthetic.dump"
+          "${compose[@]}" exec -T db createdb -U data_hub_admin -O conversation_owner data_hub_restore
+          "${compose[@]}" exec -T db pg_restore -U data_hub_admin -d data_hub_restore --exit-on-error < "$RUNNER_TEMP/data-hub-synthetic.dump"
+          "${compose[@]}" exec -T db psql -U data_hub_admin -d data_hub_restore -v ON_ERROR_STOP=1 -c 'REVOKE CONNECT, TEMPORARY ON DATABASE data_hub_restore FROM PUBLIC; GRANT CONNECT ON DATABASE data_hub_restore TO conversation_app;'
           export MAS_DATA_HUB_DATABASE_DSN=postgresql://conversation_app:fixture-app-only@db:5432/data_hub_restore
           "${compose[@]}" up -d --force-recreate --wait --wait-timeout 90 api
           "${compose[@]}" exec -T api python - --restore "$expected" < deploy/data-hub/ci_compose_smoke.py
           rm -f "$RUNNER_TEMP/data-hub-synthetic.dump"
+
+          # Real pg_dump/pg_restore + migrate_legacy_wat_evidence.sql parity proof from verbatim 9fa71b58 schema.
+          legacy_schema="wat_""evidence"
+          "${compose[@]}" exec -T db psql -U data_hub_admin -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE legacy_pilot_src;"
+          { printf 'CREATE SCHEMA %s;\nSET search_path TO %s, pg_catalog;\n' "$legacy_schema" "$legacy_schema"; cat tests/data_hub/fixtures/legacy_9fa71b58_schema.sql; cat tests/data_hub/fixtures/seed_legacy_9fa71b58.sql; } | "${compose[@]}" exec -T db psql -U data_hub_admin -d legacy_pilot_src -v ON_ERROR_STOP=1
+          "${compose[@]}" exec -T db pg_dump -U data_hub_admin -d legacy_pilot_src -n "$legacy_schema" -Fc > "$RUNNER_TEMP/legacy-9fa71b58.dump"
+          "${compose[@]}" exec -T db createdb -U data_hub_admin -O conversation_owner migrated_sync
+          { printf 'REVOKE CONNECT, TEMPORARY ON DATABASE migrated_sync FROM PUBLIC;\nGRANT CONNECT ON DATABASE migrated_sync TO conversation_app;\nCREATE SCHEMA conversation_sync AUTHORIZATION conversation_owner;\nREVOKE ALL ON SCHEMA conversation_sync FROM PUBLIC;\nSET ROLE conversation_owner;\nSET search_path TO conversation_sync, pg_catalog;\n'; cat deploy/data-hub/postgres_schema.sql; printf 'GRANT USAGE ON SCHEMA conversation_sync TO conversation_app;\nGRANT SELECT ON ALL TABLES IN SCHEMA conversation_sync TO conversation_app;\nRESET ROLE;\n'; } | "${compose[@]}" exec -T db psql -U data_hub_admin -d migrated_sync -v ON_ERROR_STOP=1
+          "${compose[@]}" exec -T db pg_restore --no-owner --no-privileges --role=conversation_owner -U data_hub_admin -d migrated_sync < "$RUNNER_TEMP/legacy-9fa71b58.dump"
+          "${compose[@]}" exec -T db psql -U data_hub_admin -d migrated_sync -v ON_ERROR_STOP=1 < deploy/data-hub/migrate_legacy_wat_evidence.sql
+          "${compose[@]}" exec -T db psql -U data_hub_admin -d migrated_sync -v ON_ERROR_STOP=1 < tests/data_hub/fixtures/verify_legacy_migration.sql
+          test "$("${compose[@]}" exec -T -e PGPASSWORD=fixture-app-only db psql -U conversation_app -d migrated_sync -Atc 'SELECT revision FROM conversation_sync.conversation')" = "2"
+          rm -f "$RUNNER_TEMP/legacy-9fa71b58.dump"

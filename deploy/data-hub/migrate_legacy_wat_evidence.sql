@@ -7,9 +7,9 @@
 -- 3. Verifies exact row counts AND bidirectional row/payload parity across all 14 tables.
 -- 4. Revokes staging schema/table access from PUBLIC and `conversation_app` runtime role.
 --
--- Precondition (run as conversation_owner after protected pg_dump from old DB):
---   pg_restore --no-owner --no-privileges -U conversation_owner -d conversation_sync legacy.dump
---   psql -v ON_ERROR_STOP=1 -U conversation_owner -d conversation_sync -f migrate_legacy_wat_evidence.sql
+-- Precondition (run as operator admin `data_hub_admin` after protected pg_dump from old DB):
+--   pg_restore --no-owner --no-privileges --role=conversation_owner -U data_hub_admin -d conversation_sync legacy.dump
+--   psql -v ON_ERROR_STOP=1 -U data_hub_admin -d conversation_sync -f migrate_legacy_wat_evidence.sql
 
 BEGIN;
 

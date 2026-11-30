@@ -2,9 +2,11 @@
 
 Preserves low-level operations (`head`, `prepare`, `submit`, `fetch`,
 `fetch-pages`, `extract`) and provides the safe local `update` workflow for
-WhatsApp ZIP archives and directories. Originals never leave the local host,
-no automatic consumer acknowledgments are sent, and no credentials or raw payloads
-are printed in error messages.
+WhatsApp ZIP archives and directories. Client read/sync paths use only Python
+stdlib modules so minimal reader installs (`pip install --no-deps`) work without
+ML, GPU, or server dependencies. Originals never leave the local host, no
+automatic consumer acknowledgments are sent, and errors never echo raw tokens,
+file paths, or source contents.
 """
 from __future__ import annotations
 
@@ -16,11 +18,39 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
-from whatsapp_transcriber.data_hub.archive_extract import stage_local_source
+from whatsapp_transcriber.data_hub.archive_extract import (
+    is_symlink_or_reparse,
+    stage_local_source,
+    validate_member_path,
+)
 from whatsapp_transcriber.data_hub.client import Client, prepare, write_once
-from whatsapp_transcriber.data_hub.delta_artifact import render_markdown
-from whatsapp_transcriber.data_hub.local_extract import NativeProcessors, process_pending
-from whatsapp_transcriber.data_hub.postgres_journal import MAX_BODY, canonical
+from whatsapp_transcriber.data_hub.delta_artifact import (
+    render_markdown,
+    validate_delta,
+    validate_page,
+)
+from whatsapp_transcriber.data_hub.postgres_journal import (
+    MAX_BODY,
+    canonical,
+    digest,
+    normalized_operation,
+)
+
+DEFAULT_JOB_OPTIONS = {
+    "ocr": False,
+    "stt_model_dir": None,
+    "stt_model_fingerprint": None,
+    "device": "cuda",
+    "compute_type": "float16",
+    "batch_size": 8,
+    "beam_size": 5,
+    "language": "pt",
+    "prompt_sha256": sha256(b"").hexdigest(),
+    "retry_tag": None,
+    "delta_base": None,
+    "skip_delta": False,
+    "page_size": 1000,
+}
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -29,16 +59,213 @@ def _write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _add_extract_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--stt-model-dir", type=Path)
-    parser.add_argument("--ocr", action="store_true")
-    parser.add_argument("--device", choices=("cuda", "cpu", "auto"), default="cuda")
-    parser.add_argument("--compute-type", default="float16")
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--beam-size", type=int, default=5)
-    parser.add_argument("--language", default="pt")
-    parser.add_argument("--prompt-file", type=Path)
-    parser.add_argument("--retry-tag")
+def _add_extract_flags(parser: argparse.ArgumentParser, *, for_update: bool = False) -> None:
+    d_device = None if for_update else "cuda"
+    d_ctype = None if for_update else "float16"
+    d_batch = None if for_update else 8
+    d_beam = None if for_update else 5
+    d_lang = None if for_update else "pt"
+    d_ocr = None if for_update else False
+
+    parser.add_argument("--stt-model-dir", type=Path, default=None)
+    parser.add_argument("--ocr", action="store_true", default=d_ocr)
+    parser.add_argument("--device", choices=("cuda", "cpu", "auto"), default=d_device)
+    parser.add_argument("--compute-type", default=d_ctype)
+    parser.add_argument("--batch-size", type=int, default=d_batch)
+    parser.add_argument("--beam-size", type=int, default=d_beam)
+    parser.add_argument("--language", default=d_lang)
+    parser.add_argument("--prompt-file", type=Path, default=None)
+    parser.add_argument("--retry-tag", default=None)
+
+
+def _load_local_extract():
+    from whatsapp_transcriber.data_hub.local_extract import (
+        NativeProcessors,
+        model_fingerprint,
+        process_pending,
+    )
+
+    return NativeProcessors, model_fingerprint, process_pending
+
+
+def _resolve_job_options(args: argparse.Namespace) -> tuple[dict, str]:
+    prompt_file = getattr(args, "prompt_file", None)
+    prompt = prompt_file.read_text(encoding="utf-8") if prompt_file is not None else ""
+    prompt_hash = sha256(prompt.encode("utf-8")).hexdigest()
+
+    stt_dir_arg = getattr(args, "stt_model_dir", None)
+    stt_dir_str = None
+    stt_fp = None
+    if stt_dir_arg is not None:
+        _, model_fingerprint, _ = _load_local_extract()
+        resolved_model = Path(stt_dir_arg).resolve(strict=True)
+        stt_fp = model_fingerprint(resolved_model)
+        stt_dir_str = str(resolved_model)
+
+    job = {
+        "ocr": bool(getattr(args, "ocr", None)),
+        "stt_model_dir": stt_dir_str,
+        "stt_model_fingerprint": stt_fp,
+        "device": getattr(args, "device", None) or DEFAULT_JOB_OPTIONS["device"],
+        "compute_type": getattr(args, "compute_type", None) or DEFAULT_JOB_OPTIONS["compute_type"],
+        "batch_size": (
+            args.batch_size
+            if getattr(args, "batch_size", None) is not None
+            else DEFAULT_JOB_OPTIONS["batch_size"]
+        ),
+        "beam_size": (
+            args.beam_size
+            if getattr(args, "beam_size", None) is not None
+            else DEFAULT_JOB_OPTIONS["beam_size"]
+        ),
+        "language": getattr(args, "language", None) or DEFAULT_JOB_OPTIONS["language"],
+        "prompt_sha256": prompt_hash,
+        "retry_tag": getattr(args, "retry_tag", None),
+        "delta_base": getattr(args, "delta_base", None),
+        "skip_delta": bool(getattr(args, "skip_delta", None)),
+        "page_size": (
+            args.page_size
+            if getattr(args, "page_size", None) is not None
+            else DEFAULT_JOB_OPTIONS["page_size"]
+        ),
+    }
+    if job["page_size"] < 1:
+        raise ValueError("invalid page size")
+    return job, prompt
+
+
+def _reconstruct_and_validate_job(args: argparse.Namespace, state: dict, prompt_path: Path) -> tuple[dict, str]:
+    saved = state.get("job")
+    if type(saved) is not dict or set(saved) != set(DEFAULT_JOB_OPTIONS):
+        raise ValueError("invalid saved job configuration")
+
+    for field in ("device", "compute_type", "batch_size", "beam_size", "language", "retry_tag", "delta_base", "page_size"):
+        explicit = getattr(args, field, None)
+        if explicit is not None and explicit != saved[field]:
+            raise ValueError("explicit resume option conflicts with saved job configuration")
+
+    if getattr(args, "ocr", None) is True and not saved["ocr"]:
+        raise ValueError("explicit --ocr conflicts with saved job configuration")
+    if getattr(args, "skip_delta", None) is True and not saved["skip_delta"]:
+        raise ValueError("explicit --skip-delta conflicts with saved job configuration")
+
+    stt_arg = getattr(args, "stt_model_dir", None)
+    if stt_arg is not None:
+        _, model_fingerprint, _ = _load_local_extract()
+        resolved_model = Path(stt_arg).resolve(strict=True)
+        if str(resolved_model) != saved["stt_model_dir"]:
+            raise ValueError("explicit --stt-model-dir conflicts with saved job configuration")
+        if model_fingerprint(resolved_model) != saved["stt_model_fingerprint"]:
+            raise ValueError("model directory fingerprint changed since job preparation")
+    elif saved["stt_model_dir"] is not None and state.get("status") not in ("extracted", "completed"):
+        _, model_fingerprint, _ = _load_local_extract()
+        resolved_model = Path(saved["stt_model_dir"]).resolve(strict=True)
+        if model_fingerprint(resolved_model) != saved["stt_model_fingerprint"]:
+            raise ValueError("saved model directory fingerprint changed")
+
+    prompt = ""
+    if saved["prompt_sha256"] != DEFAULT_JOB_OPTIONS["prompt_sha256"]:
+        if not prompt_path.is_file() or is_symlink_or_reparse(prompt_path):
+            raise ValueError("saved job prompt artifact missing")
+        prompt = prompt_path.read_text(encoding="utf-8")
+        if sha256(prompt.encode("utf-8")).hexdigest() != saved["prompt_sha256"]:
+            raise ValueError("saved job prompt checksum mismatch")
+    elif prompt_path.exists():
+        raise ValueError("unexpected job prompt artifact")
+
+    prompt_file = getattr(args, "prompt_file", None)
+    if prompt_file is not None:
+        supplied_hash = sha256(prompt_file.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+        if supplied_hash != saved["prompt_sha256"]:
+            raise ValueError("explicit --prompt-file conflicts with saved job configuration")
+
+    return dict(saved), prompt
+
+
+def _verify_existing_delta(
+    delta_dir: Path, cid: str, state: dict
+) -> dict | None:
+    mode = state.get("delta_mode")
+    if mode in (None, "none"):
+        return None
+    d_base = state.get("pinned_delta_base")
+    d_target = state.get("pinned_delta_target")
+    if type(d_base) is not int or type(d_target) is not int:
+        raise ValueError("invalid pinned delta bounds")
+    if mode == "single":
+        jpath = delta_dir / "delta.json"
+        mpath = delta_dir / "delta.md"
+        if not jpath.is_file() or not mpath.is_file():
+            raise ValueError("completed delta artifacts missing")
+        delta = json.loads(jpath.read_text(encoding="utf-8"))
+        validate_delta(delta, cid, d_base, d_target)
+        if delta["sha256"] != state.get("delta_sha256"):
+            raise ValueError("saved delta digest mismatch")
+        if mpath.read_bytes() != render_markdown(delta).encode("utf-8"):
+            raise ValueError("saved delta markdown does not match verified JSON")
+        return {
+            "mode": "single",
+            "base": d_base,
+            "target": d_target,
+            "sha256": delta["sha256"],
+            "json_path": str(jpath),
+            "markdown_path": str(mpath),
+        }
+    if mode == "paginated":
+        manifest_path = delta_dir / "range-manifest.json"
+        if not manifest_path.is_file():
+            raise ValueError("completed range-manifest.json missing")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if (
+            manifest.get("conversation_id") != cid
+            or manifest.get("base") != d_base
+            or manifest.get("target") != d_target
+            or manifest.get("range_sha256") != state.get("delta_sha256")
+            or manifest.get("acknowledged") is not False
+        ):
+            raise ValueError("saved paginated range manifest invalid")
+        page_count = manifest.get("page_count")
+        if type(page_count) is not int or page_count < 1:
+            raise ValueError("invalid paginated manifest page count")
+        for idx in range(1, page_count + 1):
+            pjson = delta_dir / f"page-{idx:06d}.json"
+            if not pjson.is_file():
+                raise ValueError("missing verified page artifact")
+            page = json.loads(pjson.read_text(encoding="utf-8"))
+            validate_page(page, cid, d_base, d_target, page["after_sequence"])
+            if page["range_sha256"] != manifest["range_sha256"]:
+                raise ValueError("page range digest mismatch")
+        return {
+            "mode": "paginated",
+            **manifest,
+            "manifest_path": str(manifest_path),
+        }
+    raise ValueError("unknown saved delta mode")
+
+
+def _build_summary(
+    cid: str,
+    state: dict,
+    receipt: dict,
+    pending_path: Path,
+    receipt_path: Path,
+    delta_info: dict | None,
+) -> dict:
+    return {
+        "conversation_id": cid,
+        "status": state["status"],
+        "head_before": state["head_before"],
+        "current_revision": state["current_revision"],
+        "import_id": receipt["import_id"],
+        "new_count": len(receipt["new_ids"]),
+        "match_count": len(receipt["matches"]),
+        "conflict_count": len(receipt["conflict_ids"]),
+        "pending_path": str(pending_path),
+        "receipt_path": str(receipt_path),
+        "extraction": state.get("extraction_counts"),
+        "delta": delta_info,
+        "acknowledged": False,
+    }
 
 
 def run_update(
@@ -50,13 +277,16 @@ def run_update(
     """Run fresh or resumed local ZIP/folder sync update without automatic ack."""
     if client_factory is None:
         client_factory = Client.from_env
-    if processors_factory is None:
-        processors_factory = NativeProcessors
+
     cid = str(UUID(args.conversation))
     work_dir = Path(args.work_dir)
+    if os.path.lexists(work_dir) and is_symlink_or_reparse(work_dir):
+        raise ValueError("work directory symlink or reparse point not permitted")
+
     state_path = work_dir / "sync-state.json"
     pending_path = work_dir / "pending-import.json"
     receipt_path = work_dir / "commit-receipt.json"
+    prompt_path = work_dir / "job-prompt.txt"
     source_dir = work_dir / "source"
     stage_dir = work_dir / "stage"
     delta_dir = work_dir / "delta"
@@ -65,21 +295,47 @@ def run_update(
         if args.source is None:
             raise ValueError("--source is required for a fresh update")
         existing = [
-            p.name
-            for p in (state_path, pending_path, receipt_path, source_dir, delta_dir)
-            if p.exists()
+            p
+            for p in (
+                state_path,
+                pending_path,
+                receipt_path,
+                prompt_path,
+                source_dir,
+                stage_dir,
+                delta_dir,
+            )
+            if os.path.lexists(p)
         ]
         if existing:
             raise ValueError(
                 "work directory already contains sync state; pass --resume or use a fresh directory"
             )
         work_dir.mkdir(parents=True, exist_ok=True)
+        job, prompt = _resolve_job_options(args)
+        pre_state = {
+            "conversation_id": cid,
+            "status": "staging",
+            "job": job,
+            "acknowledged": False,
+        }
+        _write_atomic(state_path, canonical(pre_state))
+        if prompt:
+            write_once(prompt_path, prompt)
+
         staged = stage_local_source(args.source, source_dir)
         client = client_factory()
         head_before = client.head(cid)
         if args.base is not None and args.base != head_before:
             raise ValueError("explicit --base does not match remote head")
         pending = prepare(cid, head_before, staged.chat_path, staged.media_dir)
+        expected_import_id = digest(
+            {
+                "conversation_id": cid,
+                "projection": pending["operation"]["projection"],
+                "observations": pending["operation"]["observations"],
+            }
+        )
         write_once(pending_path, canonical(pending))
         state = {
             "conversation_id": cid,
@@ -87,118 +343,219 @@ def run_update(
             "base": head_before,
             "head_before": head_before,
             "request_key": pending["operation"]["request_key"],
+            "import_id": expected_import_id,
             "source_sha256": pending["operation"]["source_sha256"],
             "chat_filename": staged.chat_path.name,
             "media_file_count": max(0, staged.file_count - 1),
+            "job": job,
+            "extraction_counts": None,
+            "pinned_delta_base": None,
+            "pinned_delta_target": None,
+            "delta_mode": None,
+            "delta_sha256": None,
             "target_revision": None,
+            "current_revision": None,
             "acknowledged": False,
         }
         _write_atomic(state_path, canonical(state))
         staged_media_dir = staged.media_dir
     else:
-        if not state_path.is_file() or not pending_path.is_file() or not source_dir.is_dir():
-            raise ValueError("work directory lacks complete resumable sync state")
+        for p in (work_dir, source_dir, source_dir / "media", stage_dir, delta_dir):
+            if os.path.lexists(p) and is_symlink_or_reparse(p):
+                raise ValueError("work directory child symlink or reparse point not permitted")
+        if not state_path.is_file():
+            raise ValueError("work directory lacks sync-state.json for --resume")
         state = json.loads(state_path.read_text(encoding="utf-8"))
+        if state.get("status") == "staging":
+            raise ValueError(
+                "incomplete pre-commit staging in work directory; start in a fresh directory"
+            )
+        if not pending_path.is_file() or not source_dir.is_dir():
+            raise ValueError("work directory lacks complete resumable sync state")
         pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        if type(pending) is not dict or set(pending) != {"conversation_id", "operation"}:
+            raise ValueError("invalid stored pending proposal")
         if state.get("conversation_id") != cid or pending.get("conversation_id") != cid:
             raise ValueError("work directory conversation does not match --conversation")
-        op = pending.get("operation") or {}
-        if op.get("request_key") != state.get("request_key"):
+        op = pending["operation"]
+        if "kind" in op:
+            raise ValueError("invalid stored operation payload")
+        normalized_operation({"kind": "import", **op})
+        expected_import_id = digest(
+            {
+                "conversation_id": cid,
+                "projection": op["projection"],
+                "observations": op["observations"],
+            }
+        )
+        if op.get("request_key") != state.get("request_key") or expected_import_id != state.get("import_id"):
             raise ValueError("pending proposal identity mismatches sync state")
         if args.base is not None and args.base != op.get("base"):
             raise ValueError("explicit --base does not match pending proposal")
-        chat_name = state.get("chat_filename")
-        staged_chat = source_dir / str(chat_name)
-        if not chat_name or not staged_chat.is_file():
-            raise ValueError("staged chat export missing in work directory")
-        staged_hash = sha256(staged_chat.read_bytes()).hexdigest()
-        if staged_hash != op.get("source_sha256"):
+
+        job, prompt = _reconstruct_and_validate_job(args, state, prompt_path)
+
+        chat_name_raw = state.get("chat_filename")
+        chat_name = validate_member_path(str(chat_name_raw or ""))
+        source_resolved = source_dir.resolve(strict=True)
+        staged_chat = (source_resolved / chat_name).resolve(strict=False)
+        if staged_chat.parent != source_resolved or is_symlink_or_reparse(staged_chat) or not staged_chat.is_file():
+            raise ValueError("staged chat export missing or unsafe")
+        if sha256(staged_chat.read_bytes()).hexdigest() != op.get("source_sha256"):
             raise ValueError("staged chat checksum mismatches pending proposal")
+
+        staged_media_dir = (source_resolved / "media").resolve(strict=True)
+        if not staged_media_dir.is_dir() or staged_media_dir.parent != source_resolved:
+            raise ValueError("staged media directory missing or unsafe")
+        if prepare(cid, op["base"], staged_chat, staged_media_dir)["operation"] != op:
+            raise ValueError("staged source observations or attachment hashes do not match pending proposal")
+
         if args.source is not None:
             with tempfile.TemporaryDirectory(prefix="wat-sync-verify-") as tmp:
                 check = stage_local_source(args.source, Path(tmp) / "src")
-                if sha256(check.chat_path.read_bytes()).hexdigest() != op.get("source_sha256"):
+                rechecked = prepare(cid, op["base"], check.chat_path, check.media_dir)
+                if rechecked["operation"] != op:
                     raise ValueError(
-                        "supplied --source differs from pending sync state; refusing overwrite"
+                        "supplied --source observations or attachments differ from pending sync state"
                     )
-        client = client_factory()
-        head_before = state["head_before"]
-        staged_media_dir = source_dir / "media"
 
-    receipt = client.submit(pending)
-    write_once(receipt_path, canonical(receipt))
-
-    extraction_counts = None
-    if args.stt_model_dir or args.ocr:
-        prompt = args.prompt_file.read_text(encoding="utf-8") if args.prompt_file else ""
-        processors = processors_factory(
-            model_dir=args.stt_model_dir,
-            ocr=args.ocr,
-            device=args.device,
-            compute_type=args.compute_type,
-            batch_size=args.batch_size,
-            beam_size=args.beam_size,
-            language=args.language,
-            prompt=prompt,
-        )
-        extraction_counts = process_pending(
-            client, pending, staged_media_dir, stage_dir, processors, args.retry_tag
-        )
-
-    current_revision = client.head(cid)
-    delta_base = args.delta_base if args.delta_base is not None else head_before
-    delta_info = None
-    if not args.skip_delta and (current_revision > delta_base or args.delta_base is not None):
-        delta_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            delta = client.delta(cid, delta_base, current_revision)
-            json_path = delta_dir / "delta.json"
-            md_path = delta_dir / "delta.md"
-            write_once(json_path, canonical(delta))
-            write_once(md_path, render_markdown(delta))
-            delta_info = {
-                "mode": "single",
-                "base": delta_base,
-                "target": current_revision,
-                "sha256": delta["sha256"],
-                "json_path": str(json_path),
-                "markdown_path": str(md_path),
-            }
-        except RuntimeError:
-            manifest = client.fetch_pages(
-                cid, delta_base, current_revision, delta_dir, limit=args.page_size
+        if state.get("status") == "completed":
+            if not receipt_path.is_file():
+                raise ValueError("completed state missing commit receipt")
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if receipt.get("import_id") != expected_import_id:
+                raise ValueError("stored commit receipt mismatches pending proposal")
+            delta_info = (
+                None
+                if job["skip_delta"]
+                else _verify_existing_delta(delta_dir, cid, state)
             )
+            return _build_summary(
+                cid, state, receipt, pending_path, receipt_path, delta_info
+            )
+
+        client = client_factory()
+
+    # Commit phase (idempotent even after unknown prior response).
+    if receipt_path.is_file():
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if receipt.get("import_id") != expected_import_id:
+            raise ValueError("stored commit receipt mismatches pending proposal")
+    else:
+        receipt = client.submit(pending)
+        write_once(receipt_path, canonical(receipt))
+
+    if state.get("status") in ("prepared", "staging"):
+        state = {
+            **state,
+            "status": "committed",
+            "target_revision": receipt["target"],
+        }
+        _write_atomic(state_path, canonical(state))
+
+    # Local extraction phase (skipped if already recorded before interruption).
+    if state.get("status") == "committed":
+        extraction_counts = None
+        if job["stt_model_dir"] or job["ocr"]:
+            NativeProcessors, _, process_pending = _load_local_extract()
+            if processors_factory is None:
+                processors_factory = NativeProcessors
+            processors = processors_factory(
+                model_dir=job["stt_model_dir"],
+                ocr=job["ocr"],
+                device=job["device"],
+                compute_type=job["compute_type"],
+                batch_size=job["batch_size"],
+                beam_size=job["beam_size"],
+                language=job["language"],
+                prompt=prompt,
+            )
+            extraction_counts = process_pending(
+                client,
+                pending,
+                staged_media_dir,
+                stage_dir,
+                processors,
+                job["retry_tag"],
+            )
+        pinned_base = (
+            job["delta_base"] if job["delta_base"] is not None else state["head_before"]
+        )
+        pinned_target = client.head(cid)
+        state = {
+            **state,
+            "status": "extracted",
+            "extraction_counts": extraction_counts,
+            "pinned_delta_base": pinned_base,
+            "pinned_delta_target": pinned_target,
+            "current_revision": pinned_target,
+        }
+        _write_atomic(state_path, canonical(state))
+
+    # Delta fetch phase using strictly pinned (base, target) from state.
+    pinned_base = state["pinned_delta_base"]
+    pinned_target = state["pinned_delta_target"]
+    delta_info = None
+    delta_mode = "none"
+    delta_sha256 = None
+
+    if not job["skip_delta"] and (
+        pinned_target > pinned_base or job["delta_base"] is not None
+    ):
+        delta_dir.mkdir(parents=True, exist_ok=True)
+        if state.get("delta_mode") == "paginated" or (
+            delta_dir / "range-manifest.json"
+        ).exists():
+            delta_mode = "paginated"
+            manifest = client.fetch_pages(
+                cid, pinned_base, pinned_target, delta_dir, limit=job["page_size"]
+            )
+            delta_sha256 = manifest["range_sha256"]
             delta_info = {
                 "mode": "paginated",
                 **manifest,
                 "manifest_path": str(delta_dir / "range-manifest.json"),
             }
+        else:
+            try:
+                delta = client.delta(cid, pinned_base, pinned_target)
+                json_path = delta_dir / "delta.json"
+                md_path = delta_dir / "delta.md"
+                write_once(json_path, canonical(delta))
+                write_once(md_path, render_markdown(delta))
+                delta_mode = "single"
+                delta_sha256 = delta["sha256"]
+                delta_info = {
+                    "mode": "single",
+                    "base": pinned_base,
+                    "target": pinned_target,
+                    "sha256": delta["sha256"],
+                    "json_path": str(json_path),
+                    "markdown_path": str(md_path),
+                }
+            except RuntimeError:
+                delta_mode = "paginated"
+                manifest = client.fetch_pages(
+                    cid, pinned_base, pinned_target, delta_dir, limit=job["page_size"]
+                )
+                delta_sha256 = manifest["range_sha256"]
+                delta_info = {
+                    "mode": "paginated",
+                    **manifest,
+                    "manifest_path": str(delta_dir / "range-manifest.json"),
+                }
 
     state = {
         **state,
         "status": "completed",
+        "delta_mode": delta_mode,
+        "delta_sha256": delta_sha256,
         "target_revision": receipt["target"],
-        "current_revision": current_revision,
-        "import_id": receipt["import_id"],
+        "current_revision": pinned_target,
         "acknowledged": False,
     }
     _write_atomic(state_path, canonical(state))
-
-    return {
-        "conversation_id": cid,
-        "status": "completed",
-        "head_before": head_before,
-        "current_revision": current_revision,
-        "import_id": receipt["import_id"],
-        "new_count": len(receipt["new_ids"]),
-        "match_count": len(receipt["matches"]),
-        "conflict_count": len(receipt["conflict_ids"]),
-        "pending_path": str(pending_path),
-        "receipt_path": str(receipt_path),
-        "extraction": extraction_counts,
-        "delta": delta_info,
-        "acknowledged": False,
-    }
+    return _build_summary(cid, state, receipt, pending_path, receipt_path, delta_info)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -244,21 +601,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pending", type=Path, required=True)
     p.add_argument("--media-dir", type=Path, required=True)
     p.add_argument("--stage-dir", type=Path, required=True)
-    _add_extract_flags(p)
+    _add_extract_flags(p, for_update=False)
 
     p = sub.add_parser(
         "update",
         help="Safely stage a local WhatsApp ZIP or directory, submit, optionally extract, and fetch verified delta.",
     )
     p.add_argument("--conversation", required=True)
-    p.add_argument("--source", type=Path)
+    p.add_argument("--source", type=Path, default=None)
     p.add_argument("--work-dir", type=Path, required=True)
-    p.add_argument("--base", type=int)
-    p.add_argument("--delta-base", type=int)
+    p.add_argument("--base", type=int, default=None)
+    p.add_argument("--delta-base", type=int, default=None)
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--page-size", type=int, default=1000)
-    p.add_argument("--skip-delta", action="store_true")
-    _add_extract_flags(p)
+    p.add_argument("--page-size", type=int, default=None)
+    p.add_argument("--skip-delta", action="store_true", default=None)
+    _add_extract_flags(p, for_update=True)
 
     return parser
 
@@ -291,14 +648,22 @@ def main(argv: list[str] | None = None) -> None:
         elif args.command == "head":
             rev = client.head(args.conversation)
             if args.as_json:
-                print(canonical({"conversation_id": str(UUID(args.conversation)), "revision": rev}))
+                print(
+                    canonical(
+                        {"conversation_id": str(UUID(args.conversation)), "revision": rev}
+                    )
+                )
             else:
                 print(rev)
         elif args.command == "fetch-pages":
             print(
                 canonical(
                     client.fetch_pages(
-                        args.conversation, args.base, args.target, args.out_dir, args.page_size
+                        args.conversation,
+                        args.base,
+                        args.target,
+                        args.out_dir,
+                        args.page_size,
                     )
                 )
             )
@@ -308,6 +673,7 @@ def main(argv: list[str] | None = None) -> None:
             write_once(args.markdown_out, render_markdown(result))
             print("Delta verified and rendered; no consumer acknowledgment sent.")
         elif args.command == "extract":
+            NativeProcessors, _, process_pending = _load_local_extract()
             pending = json.loads(args.pending.read_text(encoding="utf-8"))
             prompt = args.prompt_file.read_text(encoding="utf-8") if args.prompt_file else ""
             processors = NativeProcessors(
@@ -323,19 +689,18 @@ def main(argv: list[str] | None = None) -> None:
             print(
                 canonical(
                     process_pending(
-                        client, pending, args.media_dir, args.stage_dir, processors, args.retry_tag
+                        client,
+                        pending,
+                        args.media_dir,
+                        args.stage_dir,
+                        processors,
+                        args.retry_tag,
                     )
                 )
             )
     except Exception as exc:
-        # Never print raw request headers, credentials, or decoded source slices.
-        if type(exc) in (
-            ValueError,
-            RuntimeError,
-            FileNotFoundError,
-            IsADirectoryError,
-            NotADirectoryError,
-        ):
+        # Never echo raw filenames, OS path exceptions, tokens, or decoded source content.
+        if type(exc) in (ValueError, RuntimeError):
             parser.exit(1, f"wat-sync failed: {type(exc).__name__}: {exc}\n")
         parser.exit(1, f"wat-sync failed: {type(exc).__name__}\n")
 

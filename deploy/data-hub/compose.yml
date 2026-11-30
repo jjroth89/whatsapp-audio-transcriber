@@ -4,16 +4,16 @@ services:
   db:
     image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     environment:
-      POSTGRES_USER: conversation_owner
-      POSTGRES_DB: conversation_sync
-      POSTGRES_PASSWORD: ${MAS_DATA_HUB_POSTGRES_PASSWORD:?owner-provided secret required}
+      POSTGRES_USER: data_hub_admin
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${MAS_DATA_HUB_ADMIN_PASSWORD:-${MAS_DATA_HUB_POSTGRES_PASSWORD:?operator cluster admin password required}}
     volumes:
       - data_hub_db:/var/lib/postgresql/data
       - ./bootstrap-db.sh:/docker-entrypoint-initdb.d/10-data-hub-init.sh:ro
       - ./postgres_schema.sql:/data-hub-init/postgres_schema.sql:ro
     networks: [data_hub_internal]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U conversation_owner -d conversation_sync"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U data_hub_admin -d conversation_sync"]
       interval: 5s
       timeout: 3s
       retries: 12
