@@ -12,6 +12,7 @@ from threading import RLock
 from uuid import UUID, uuid5
 
 from windowed_reconciliation import Observation, PARSER_PROJECTION, propose_windowed
+from native_extraction import normalize_key, normalize_result
 
 
 def _json(value):
@@ -101,6 +102,7 @@ class Receipt:
     new_ids: tuple
     matches: tuple
     conflict_ids: tuple
+    accepted: tuple  # (source ordinal, canonical UUID, source revision)
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,10 @@ class _State:
     events: tuple = ()
     checkpoints: dict = field(default_factory=dict)
     acknowledgments: dict = field(default_factory=dict)
+    extraction_attempts: dict = field(default_factory=dict)  # immutable canonical JSON strings
+    extraction_success: dict = field(default_factory=dict)
+    extraction_links: frozenset = frozenset()
+    enrichment_requests: dict = field(default_factory=dict)
 
 
 def _ordered(messages):
@@ -197,17 +203,19 @@ class Ledger:
             target = s.revision + 1
             messages, conflicts, links = dict(s.messages), dict(s.conflicts), dict(s.links)
             events = list(s.events)
-            new_ids, matches, conflict_ids = [], [], []
+            new_ids, matches, conflict_ids, accepted = [], [], [], []
             for row, (kind, candidates) in zip(rows, proposals):
                 if kind == "match":
                     mid = prior[candidates[0]].message_id
                     links[digest, row.ordinal] = mid
                     matches.append((row.ordinal, mid))
+                    accepted.append((row.ordinal, mid, len(messages[mid].versions)))
                 elif kind == "new":
                     mid = self._id("message", digest, row.ordinal)
                     messages[mid] = Message(mid, len(events) + 1, (row,))
                     links[digest, row.ordinal] = mid
                     new_ids.append(mid)
+                    accepted.append((row.ordinal, mid, 1))
                     _emit(events, target, "new", {"message_id": mid,
                           "message_revision": 1, "import_id": digest, "observation": asdict(row)})
                 elif kind == "conflict":
@@ -219,7 +227,7 @@ class Ledger:
                     _emit(events, target, "conflict", asdict(conflict))
                 else:
                     raise ValueError("unexpected proposal kind")
-            receipt = Receipt(digest, s.revision, target, tuple(new_ids), tuple(matches), tuple(conflict_ids))
+            receipt = Receipt(digest, s.revision, target, tuple(new_ids), tuple(matches), tuple(conflict_ids), tuple(accepted))
             # Publish one complete replacement only after all proposal processing succeeds.
             self._state = replace(s, revision=target, messages=messages,
                 imports={**s.imports, digest: rows}, keys={**s.keys, request_key: digest},
@@ -281,6 +289,91 @@ class Ledger:
                 events=tuple(events), resolutions={**s.resolutions, conflict_id: resolution})
             return resolution
 
+    @property
+    def extraction_records(self):
+        with self._lock:
+            return tuple(json.loads(v) for _, v in sorted(self._state.extraction_attempts.items()))
+
+    def cache_lookup(self, key_sha256):
+        with self._lock:
+            s = self._state
+            aid = s.extraction_success.get(key_sha256)
+            return {"hit": aid is not None,
+                    "attempt": json.loads(s.extraction_attempts[aid]) if aid else None}
+
+    def enrich(self, request_key, expected_base, message_id, message_revision,
+               extraction_key, result=None, attempt_id=None):
+        """Record a local extraction and/or link a compatible successful attempt.
+
+        Attachment occurrence and extraction content identity remain independent.
+        Never revise source text, auto-resolve conflicts, or replace a cached success.
+        """
+        request_key = _key(request_key)
+        expected_base = _revision(expected_base)
+        message_revision = _revision(message_revision)
+        key = normalize_key(extraction_key)
+        key_sha = _digest(_json(key))
+        if key["scope"] != self.conversation_id or (result is None) == (attempt_id is None):
+            raise ValueError("scope mismatch or missing/ambiguous extraction choice")
+        if result is not None:
+            result = normalize_result(key["kind"], result)
+        signature = _digest(_json({"message_id": message_id, "message_revision": message_revision,
+                                   "key": key, "result": result, "attempt_id": attempt_id}))
+        with self._lock:
+            s = self._state
+            prior = s.enrichment_requests.get(request_key)
+            if prior:
+                if prior[0] != signature:
+                    raise ValueError("enrichment request key reused")
+                return json.loads(prior[1])
+            if expected_base != s.revision:
+                raise ValueError("stale base revision")
+            msg = s.messages.get(message_id)
+            if msg is None or message_revision != len(msg.versions):
+                raise ValueError("unknown message or stale source revision")
+            obs = msg.current
+            if obs.attachment_sha256 != key["content_sha256"]:
+                raise ValueError("extraction does not match occurrence bytes")
+            if (key["kind"] == "stt" and obs.attachment_type != "audio") or (
+                    key["kind"] == "ocr" and obs.attachment_type not in ("document", "image")):
+                raise ValueError("incompatible attachment kind")
+            attempts, successes = dict(s.extraction_attempts), dict(s.extraction_success)
+            existing = successes.get(key_sha)
+            if attempt_id is not None:
+                if attempt_id != existing or attempt_id not in attempts:
+                    raise ValueError("cache attempt is not the compatible successful result")
+                aid = attempt_id
+            elif existing is not None:
+                record = json.loads(attempts[existing])
+                if record["result"] != result:
+                    raise ValueError("successful extraction is immutable; change processing key")
+                aid = existing
+            else:
+                aid = str(uuid5(self._namespace, "extraction:" + request_key + ":" + key_sha))
+                record = {"attempt_id": aid, "key_sha256": key_sha, "key": key, "result": result}
+                attempts[aid] = _json(record)
+                if result["status"] == "success":
+                    successes[key_sha] = aid
+            record = json.loads(attempts[aid])
+            link = (message_id, message_revision, aid)
+            linked = link not in s.extraction_links
+            target = s.revision + int(linked)
+            events = list(s.events)
+            if linked:
+                _emit(events, target, "enrichment", {"message_id": message_id,
+                    "message_revision": message_revision, "attempt_id": aid,
+                    "key_sha256": key_sha, "attachment_sha256": obs.attachment_sha256,
+                    "attachment_filename": obs.attachment_filename,
+                    "status": record["result"]["status"]})
+            receipt = {"message_id": message_id, "message_revision": message_revision,
+                       "attempt_id": aid, "key_sha256": key_sha, "status": record["result"]["status"],
+                       "target": target, "linked": linked}
+            self._state = replace(s, revision=target, events=tuple(events),
+                extraction_attempts=attempts, extraction_success=successes,
+                extraction_links=s.extraction_links | {link},
+                enrichment_requests={**s.enrichment_requests, request_key: (signature, _json(receipt))})
+            return receipt
+
     def delta(self, base, target=None):
         base = _revision(base)
         with self._lock:
@@ -289,10 +382,12 @@ class Ledger:
             if not base <= target <= s.revision:
                 raise ValueError("invalid delta range")
             events = tuple(e for e in s.events if base < e.revision <= target)
-            body = _json({"schema": "synthetic-delta-r1", "conversation_id": self.conversation_id,
+            referenced = sorted({json.loads(e.payload)["attempt_id"] for e in events if e.kind == "enrichment"})
+            body = _json({"schema": "synthetic-delta-r2", "conversation_id": self.conversation_id,
                 "base_revision": base, "target_revision": target,
                 "events": [{"sequence": e.sequence, "revision": e.revision, "kind": e.kind,
-                            "payload": json.loads(e.payload)} for e in events]})
+                            "payload": json.loads(e.payload)} for e in events],
+                "extractions": [json.loads(s.extraction_attempts[aid]) for aid in referenced]})
             return Delta(base, target, body, _digest(body), events)
 
     def checkpoint(self, consumer):

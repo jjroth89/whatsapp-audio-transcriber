@@ -168,7 +168,7 @@ class ApiTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("WAT_TEST_DSN"), "explicit disposable PostgreSQL test DSN required")
-class PostgresTests(unittest.TestCase):
+class PostgresFixture(unittest.TestCase):
     def setUp(self):
         import psycopg
         from psycopg import sql
@@ -187,6 +187,8 @@ class PostgresTests(unittest.TestCase):
         with psycopg.connect(self.dsn) as conn:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(self.schema)))
 
+@unittest.skipUnless(os.environ.get("WAT_TEST_DSN"), "explicit disposable PostgreSQL test DSN required")
+class PostgresTests(PostgresFixture):
     def test_reopen_replay_and_delta(self):
         p = proposal(A)
         first = self.store.apply(CID, p)

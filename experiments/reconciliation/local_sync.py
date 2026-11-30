@@ -18,6 +18,7 @@ from uuid import UUID
 from windowed_reconciliation import parse_observations, PARSER_PROJECTION
 from postgres_journal import canonical, digest, normalized_operation, MAX_BODY
 from delta_artifact import validate_delta, render_markdown
+from native_extraction import normalize_key, normalize_result
 
 MAX_RESPONSE = 64 * 1024 * 1024
 
@@ -137,12 +138,65 @@ class Client:
         expected = digest({"conversation_id": cid, "projection": op["projection"],
                            "observations": op["observations"]})
         result = self.request(cid, "operations/import", op).get("result")
-        if (type(result) is not dict or set(result) != {"import_id", "base", "target", "new_ids", "matches", "conflict_ids"}
+        if (type(result) is not dict or set(result) != {"import_id", "base", "target", "new_ids", "matches", "conflict_ids", "accepted"}
                 or result["import_id"] != expected or type(result["base"]) is not int
                 or type(result["target"]) is not int or not 0 <= result["base"] < result["target"]
                 or any(type(result[k]) is not list for k in ("new_ids", "matches", "conflict_ids"))
                 or sum(len(result[k]) for k in ("new_ids", "matches", "conflict_ids")) != len(op["observations"])):
             raise ValueError("commit receipt not verified")
+        if type(result["accepted"]) is not list:
+            raise ValueError("missing accepted occurrence map")
+        accepted = result["accepted"]
+        if len(accepted) != len(result["new_ids"]) + len(result["matches"]):
+            raise ValueError("accepted occurrence count mismatch")
+        seen = set()
+        accepted_ids = set()
+        for row in accepted:
+            if (type(row) is not list or len(row) != 3 or type(row[0]) is not int
+                    or not 1 <= row[0] <= len(op["observations"]) or row[0] in seen
+                    or type(row[2]) is not int or row[2] < 1):
+                raise ValueError("invalid accepted occurrence")
+            seen.add(row[0])
+            accepted_ids.add(str(UUID(row[1])))
+        if accepted_ids != set(result["new_ids"]) | {r[1] for r in result["matches"]}:
+            raise ValueError("accepted identity mismatch")
+        return result
+
+    def cache(self, cid, extraction_key):
+        k = normalize_key(extraction_key)
+        if k["scope"] != str(UUID(cid)):
+            raise ValueError("cache scope mismatch")
+        ksha = digest(k)
+        value = self.request(cid, "cache/" + ksha)
+        if type(value) is not dict or set(value) != {"hit", "attempt"} or type(value["hit"]) is not bool:
+            raise ValueError("invalid cache reply")
+        if not value["hit"]:
+            if value["attempt"] is not None:
+                raise ValueError("invalid cache miss")
+            return None
+        rec = value["attempt"]
+        if type(rec) is not dict or set(rec) != {"attempt_id", "key_sha256", "key", "result"}:
+            raise ValueError("invalid cache attempt")
+        str(UUID(rec["attempt_id"]))
+        if rec["key"] != k or rec["key_sha256"] != ksha or normalize_result(k["kind"], rec["result"])["status"] != "success":
+            raise ValueError("incompatible cache hit")
+        return rec
+
+    def enrich(self, cid, op):
+        normalized_operation({"kind": "enrich", **op})
+        result = self.request(cid, "operations/enrich", op).get("result")
+        if (type(result) is not dict or set(result) != {"message_id", "message_revision", "attempt_id",
+                "key_sha256", "status", "target", "linked"}
+                or result["message_id"] != op["message_id"] or result["message_revision"] != op["message_revision"]
+                or result["key_sha256"] != digest(op["extraction_key"])
+                or result["status"] not in ("success","partial","failed")
+                or type(result["target"]) is not int or type(result["linked"]) is not bool):
+            raise ValueError("enrichment receipt not verified")
+        str(UUID(result["attempt_id"]))
+        if op["attempt_id"] is not None and result["attempt_id"] != op["attempt_id"]:
+            raise ValueError("unexpected attempt identity")
+        if op["result"] is not None and result["status"] != op["result"]["status"]:
+            raise ValueError("unexpected extraction status")
         return result
 
     def delta(self, cid, base, target=None):

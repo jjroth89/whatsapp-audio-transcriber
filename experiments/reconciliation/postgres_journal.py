@@ -12,6 +12,7 @@ from uuid import UUID
 
 from ledger_spike import Ledger
 from windowed_reconciliation import Observation, PARSER_PROJECTION
+from native_extraction import normalize_key, normalize_result
 
 MAX_COMMANDS = 2000
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
@@ -79,6 +80,19 @@ def normalized_operation(op):
             raise ValueError("invalid action")
         if op["message_id"] is not None:
             scope_id(op["message_id"])
+    elif kind == "enrich":
+        shape(op, ("kind", "request_key", "base", "message_id", "message_revision", "extraction_key", "result", "attempt_id"))
+        key(op["request_key"])
+        revision(op["base"])
+        scope_id(op["message_id"])
+        revision(op["message_revision"])
+        k = normalize_key(op["extraction_key"])
+        if (op["result"] is None) == (op["attempt_id"] is None):
+            raise ValueError("choose result or cached attempt")
+        if op["result"] is not None:
+            normalize_result(k["kind"], op["result"])
+        else:
+            scope_id(op["attempt_id"])
     elif kind == "ack":
         shape(op, ("kind", "consumer", "base", "target", "sha256"))
         key(op["consumer"])
@@ -102,16 +116,19 @@ def execute(ledger, op):
                                       [Observation(**row) for row in op["observations"]])
     elif kind == "resolve":
         result = ledger.resolve(op["conflict_id"], op["base"], op["action"], op["message_id"])
+    elif kind == "enrich":
+        result = ledger.enrich(op["request_key"], op["base"], op["message_id"], op["message_revision"],
+                               op["extraction_key"], op["result"], op["attempt_id"])
     else:
         result = ledger.ack(op["consumer"], op["base"], op["target"], op["sha256"])
     return json.loads(canonical(asdict(result) if is_dataclass(result) else result))
 
 
-def delta_body(conversation_id, base, target, rows):
-    body = canonical({"schema": "synthetic-delta-r1", "conversation_id": conversation_id,
+def delta_body(conversation_id, base, target, rows, extractions=()):
+    body = canonical({"schema": "synthetic-delta-r2", "conversation_id": conversation_id,
         "base_revision": base, "target_revision": target,
         "events": [{"sequence": seq, "revision": rev, "kind": kind, "payload": payload}
-                   for seq, rev, kind, payload in rows]})
+                   for seq, rev, kind, payload in rows], "extractions": list(extractions)})
     return {"base": base, "target": target, "body": body,
             "sha256": sha256(body.encode("utf-8")).hexdigest()}
 
@@ -158,6 +175,9 @@ class PostgresJournal:
             raise RuntimeError("journal state mismatch")
         if stored != [(e.sequence, e.revision, e.kind, json.loads(e.payload)) for e in expected]:
             raise RuntimeError("event projection diverged")
+        extractions = conn.execute("SELECT record FROM wat_extraction WHERE conversation_id=%s ORDER BY attempt_id", (cid,)).fetchall()
+        if [r[0] for r in extractions] != list(ledger.extraction_records):
+            raise RuntimeError("extraction projection diverged")
         return ledger
 
     def apply(self, conversation_id, operation):
@@ -180,6 +200,7 @@ class PostgresJournal:
             size = len(canonical(op).encode("utf-8"))
             if count >= MAX_COMMANDS or journal_bytes + size > MAX_JOURNAL_BYTES:
                 raise ValueError("journal capacity reached; migration required")
+            prior_attempts = {r["attempt_id"] for r in ledger.extraction_records}
             result = execute(ledger, op)
             new_events = ledger.delta(rev).events
             if seq + len(new_events) > MAX_HISTORY_EVENTS:
@@ -189,6 +210,11 @@ class PostgresJournal:
             for e in new_events:
                 conn.execute("INSERT INTO wat_event(conversation_id,sequence,revision,kind,payload) "
                     "VALUES (%s,%s,%s,%s,%s::jsonb)", (cid, e.sequence, e.revision, e.kind, e.payload))
+            for record in ledger.extraction_records:
+                if record["attempt_id"] not in prior_attempts:
+                    conn.execute("INSERT INTO wat_extraction(conversation_id,attempt_id,key_sha256,status,record) "
+                        "VALUES (%s,%s,%s,%s,%s::jsonb)", (cid, record["attempt_id"], record["key_sha256"],
+                        record["result"]["status"], canonical(record)))
             conn.execute("INSERT INTO wat_command(conversation_id,ordinal,digest,operation,receipt_sha256,receipt) "
                 "VALUES (%s,%s,%s,%s::jsonb,%s,%s::jsonb)",
                 (cid, count + 1, d, canonical(op), digest(result), canonical(result)))
@@ -215,4 +241,18 @@ class PostgresJournal:
                 (cid, base, target, MAX_DELTA_EVENTS + 1)).fetchall()
             if len(rows) > MAX_DELTA_EVENTS:
                 raise ValueError("delta too large; request smaller revision range")
-            return delta_body(cid, base, target, rows)
+            refs = sorted({payload["attempt_id"] for _, _, kind, payload in rows if kind == "enrichment"})
+            extractions = []
+            if refs:
+                extractions = [r[0] for r in conn.execute("SELECT record FROM wat_extraction "
+                    "WHERE conversation_id=%s AND attempt_id=ANY(%s::uuid[]) ORDER BY attempt_id", (cid, refs)).fetchall()]
+                if [r["attempt_id"] for r in extractions] != refs:
+                    raise RuntimeError("missing extraction evidence")
+            return delta_body(cid, base, target, rows, extractions)
+
+    def cache_lookup(self, conversation_id, key_sha256):
+        cid, k = scope_id(conversation_id), hash_value(key_sha256)
+        with self.connect() as conn:
+            row = conn.execute("SELECT record FROM wat_extraction WHERE conversation_id=%s "
+                "AND key_sha256=%s AND status='success'", (cid, k)).fetchone()
+            return {"hit": row is not None, "attempt": row[0] if row else None}

@@ -21,9 +21,20 @@ CREATE TABLE wat_event (
     conversation_id uuid NOT NULL REFERENCES wat_conversation(id),
     sequence bigint NOT NULL CHECK (sequence > 0),
     revision bigint NOT NULL CHECK (revision > 0),
-    kind text NOT NULL CHECK (kind IN ('new', 'conflict', 'revision', 'link')),
+    kind text NOT NULL CHECK (kind IN ('new', 'conflict', 'revision', 'link', 'enrichment')),
     payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
     PRIMARY KEY (conversation_id, sequence)
 );
 CREATE INDEX wat_event_revision ON wat_event(conversation_id, revision, sequence);
 -- Deliberately no bytea, large object, archive, file path, or binary upload column.
+
+CREATE TABLE wat_extraction (
+    conversation_id uuid NOT NULL REFERENCES wat_conversation(id),
+    attempt_id uuid NOT NULL,
+    key_sha256 text NOT NULL CHECK (key_sha256 ~ '^[0-9a-f]{64}$'),
+    status text NOT NULL CHECK (status IN ('success', 'partial', 'failed')),
+    record jsonb NOT NULL CHECK (jsonb_typeof(record) = 'object'),
+    PRIMARY KEY (conversation_id, attempt_id)
+);
+CREATE UNIQUE INDEX wat_extraction_success ON wat_extraction(conversation_id,key_sha256)
+    WHERE status='success';

@@ -37,7 +37,7 @@ def grants_from_json(raw):
         if type(permissions) is not list or not permissions or any(type(p) is not str for p in permissions):
             raise ValueError("invalid permissions")
         perms = frozenset(permissions)
-        if not perms <= {"read", "import", "resolve", "ack"}:
+        if not perms <= {"read", "import", "resolve", "ack", "enrich", "cache"}:
             raise ValueError("unknown permission")
         consumer = item.get("consumer")
         if "ack" in perms and (type(consumer) is not str or not consumer.strip()):
@@ -117,7 +117,7 @@ def create_app(journal, grants):
 
     @app.post("/v1/conversations/{cid}/operations/{kind}")
     async def operation(cid: str, kind: str, request: Request):
-        if kind not in ("import", "resolve", "ack"):
+        if kind not in ("import", "resolve", "ack", "enrich"):
             raise HTTPException(404, "unknown operation")
         cid, grant = authorize(request, cid, kind)
         data = await _body(request)
@@ -128,6 +128,12 @@ def create_app(journal, grants):
         data["kind"] = kind
         result = await call(journal.apply, cid, data)
         return JSONResponse({"result": result}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/v1/conversations/{cid}/cache/{key_sha256}")
+    async def cache(cid: str, key_sha256: str, request: Request):
+        cid, _ = authorize(request, cid, "cache")
+        result = await call(journal.cache_lookup, cid, key_sha256)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/conversations/{cid}/head")
     async def head(cid: str, request: Request):

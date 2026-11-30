@@ -38,7 +38,7 @@ jobs:
       - name: Install isolated service test dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/wat-test"
-          "$RUNNER_TEMP/wat-test/bin/python" -m pip install -r experiments/reconciliation/requirements-service.txt 'httpx>=0.27,<1'
+          "$RUNNER_TEMP/wat-test/bin/python" -m pip install -r experiments/reconciliation/requirements-service.txt 'httpx>=0.27,<1' 'pypdf>=5,<7'
       - name: Run synthetic suite including real PostgreSQL and HTTP
         run: |
           "$RUNNER_TEMP/wat-test/bin/python" - <<'PY'
