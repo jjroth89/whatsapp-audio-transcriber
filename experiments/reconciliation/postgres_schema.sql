@@ -4,7 +4,8 @@ CREATE TABLE wat_conversation (
     id uuid PRIMARY KEY,
     revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
     command_count bigint NOT NULL DEFAULT 0 CHECK (command_count >= 0),
-    event_count bigint NOT NULL DEFAULT 0 CHECK (event_count >= 0)
+    event_count bigint NOT NULL DEFAULT 0 CHECK (event_count >= 0),
+    journal_bytes bigint NOT NULL DEFAULT 0 CHECK (journal_bytes >= 0)
 );
 CREATE TABLE wat_command (
     conversation_id uuid NOT NULL REFERENCES wat_conversation(id),
