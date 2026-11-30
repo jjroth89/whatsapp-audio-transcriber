@@ -300,6 +300,7 @@ class Ledger:
 
     def ack(self, consumer, base, target, digest):
         consumer = _key(consumer)
+        base, target = _revision(base), _revision(target)
         with self._lock:
             s = self._state
             delta = self.delta(base, target)
