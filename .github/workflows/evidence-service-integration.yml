@@ -1,0 +1,49 @@
+name: Evidence service integration (synthetic)
+on:
+  push:
+    branches: [spike/issue5-reconciliation]
+    paths:
+      - 'experiments/reconciliation/**'
+      - '.github/workflows/evidence-service-integration.yml'
+permissions:
+  contents: read
+concurrency:
+  group: wat-evidence-integration
+  cancel-in-progress: true
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: wat_test
+          POSTGRES_PASSWORD: wat-test-only
+          POSTGRES_DB: wat_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wat_test -d wat_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      WAT_TEST_DSN: postgresql://wat_test:wat-test-only@127.0.0.1:5432/wat_test
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install isolated service test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wat-test"
+          "$RUNNER_TEMP/wat-test/bin/python" -m pip install -r experiments/reconciliation/requirements-service.txt 'httpx>=0.27,<1'
+      - name: Run synthetic suite including real PostgreSQL and HTTP
+        run: |
+          "$RUNNER_TEMP/wat-test/bin/python" - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover("experiments/reconciliation")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)
+          PY
