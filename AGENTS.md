@@ -1,3 +1,9 @@
+## MAS Data Hub — Conversation Sync (MAS-DH-01 candidate)
+
+WAT is the local WhatsApp producer; Micélio Data Hub is the reusable managed PostgreSQL platform, and Conversation Sync its first domain interface. The existing standalone `whatsapp-transcribe` CLI remains supported. The deployed synthetic pilot at commit `9fa71b58594eb5109bb68f6f3f8e85877c8c1f82` passed Windows incremental sync, recovery and both consumer tests; new naming and installed `wat-sync` are under development, not yet active. No live business ingestion approved. Original media/documents/export archives never reach VPS/database, including logs/cache/encoded originals. Local processing only; no paid fallback.
+
+Canonical [Data Hub architecture, API, onboarding, recovery and Hermes integration](https://github.com/jjroth89/micelio-ai-stack/tree/084759375c1b415ff23e6ca94f5804fd1be78b7f/docs/data-hub). Sprint [MAS #7](https://github.com/jjroth89/micelio-ai-stack/issues/7); producer [WAT #5](https://github.com/jjroth89/whatsapp-audio-transcriber/issues/5). Candidate client details will be updated to actual tested CLI syntax before deployment. Do not use standalone packaging to upload originals to Hermes or the Data Hub.
+
 # Agentic Integration Guide: Hermes Agent & ChatGPT Desktop
 
 This document outlines how autonomous AI agents and desktop LLM assistants (such as **Hermes Agent** and **ChatGPT Desktop**) should interact with this repository and consume its outputs.
