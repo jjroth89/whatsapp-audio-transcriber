@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_USER: data_hub_admin
       POSTGRES_DB: postgres
-      POSTGRES_PASSWORD: ${MAS_DATA_HUB_ADMIN_PASSWORD:-${MAS_DATA_HUB_POSTGRES_PASSWORD:?operator cluster admin password required}}
+      POSTGRES_PASSWORD: ${MAS_DATA_HUB_ADMIN_PASSWORD:?operator cluster admin password required}
     volumes:
       - data_hub_db:/var/lib/postgresql/data
       - ./bootstrap-db.sh:/docker-entrypoint-initdb.d/10-data-hub-init.sh:ro
