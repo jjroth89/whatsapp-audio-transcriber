@@ -43,13 +43,13 @@ class LegacyMigrationSqlTests(unittest.TestCase):
         self.assertNotIn("DROP SCHEMA", sql_text.upper())
         self.assertNotIn("DROP TABLE", sql_text.upper())
         self.assertIn("RAISE EXCEPTION", sql_text)
+        self.assertIn("EXCEPT ALL", sql_text)
+        self.assertIn("REVOKE ALL ON SCHEMA wat_evidence FROM PUBLIC", sql_text)
+        self.assertIn("conversation_app", sql_text)
         for old_tbl, new_tbl in EXPECTED_TABLES:
             self.assertIn(f"INSERT INTO conversation_sync.{new_tbl}", sql_text)
             self.assertIn(f"FROM wat_evidence.{old_tbl}", sql_text)
-            self.assertRegex(
-                sql_text,
-                re.compile(rf"ON CONFLICT DO NOTHING"),
-            )
+            self.assertIn("ON CONFLICT DO NOTHING", sql_text)
 
     @unittest.skipUnless(
         os.environ.get("MAS_DATA_HUB_TEST_DSN"),
@@ -63,7 +63,6 @@ class LegacyMigrationSqlTests(unittest.TestCase):
         legacy_sql = canonical_sql
         for old_tbl, new_tbl in sorted(EXPECTED_TABLES, key=lambda pair: -len(pair[1])):
             legacy_sql = re.sub(rf"\b{re.escape(new_tbl)}\b", old_tbl, legacy_sql)
-        # Disambiguate index names so legacy schema creation is faithful.
         legacy_sql = legacy_sql.replace("conversation_event_revision", "wat_event_revision")
         legacy_sql = legacy_sql.replace("conversation_extraction_success", "wat_extraction_success")
         legacy_sql = legacy_sql.replace("conversation_event_message", "wat_event_message")
@@ -72,6 +71,7 @@ class LegacyMigrationSqlTests(unittest.TestCase):
 
         tmp_src_schema = "legacy_src_" + uuid4().hex[:12]
         tmp_dst_schema = "conv_dst_" + uuid4().hex[:12]
+        legacy_stage = "wat_stage_" + uuid4().hex[:12]
 
         with psycopg.connect(dsn) as conn:
             conn.execute(f"CREATE SCHEMA {tmp_src_schema}")
@@ -87,12 +87,20 @@ class LegacyMigrationSqlTests(unittest.TestCase):
             src_journal.apply(CID, proposal(B, 1, "import-2"))
             expected_head = src_journal.head(CID)
             expected_delta = src_journal.delta(CID, 0, expected_head)
+            first_msg_id = expected_delta and json_first_msg(expected_delta)
+            expected_history = src_journal.history(CID, first_msg_id)
+            expected_ack = src_journal.apply(
+                CID,
+                {
+                    "kind": "ack",
+                    "consumer": "consumer-1",
+                    "base": 0,
+                    "target": expected_head,
+                    "sha256": expected_delta["sha256"],
+                },
+            )
+            self.assertEqual(expected_ack, expected_head)
 
-            # Build parameterized migration script substituting our isolated CI schemas
-            # into wat_evidence -> conversation_sync cleanly (proves exact SQL semantics).
-            rewritten = MIGRATION_SQL.read_text(encoding="utf-8")
-            # Build temporary legacy-named copy of tmp_src_schema using legacy tables
-            legacy_stage = "wat_stage_" + uuid4().hex[:12]
             with psycopg.connect(dsn) as conn:
                 conn.execute(f"CREATE SCHEMA {legacy_stage}")
                 conn.execute(f"SET LOCAL search_path TO {legacy_stage}, pg_catalog")
@@ -102,29 +110,49 @@ class LegacyMigrationSqlTests(unittest.TestCase):
                         f"INSERT INTO {legacy_stage}.{old_tbl} SELECT * FROM {tmp_src_schema}.{new_tbl}"
                     )
 
-            sql_exec = rewritten.replace("wat_evidence.", f"{legacy_stage}.").replace(
-                "'wat_evidence.", f"'{legacy_stage}."
-            ).replace(
-                "conversation_sync.", f"{tmp_dst_schema}."
-            ).replace(
-                "'conversation_sync.", f"'{tmp_dst_schema}."
-            ).replace("BEGIN;", "").replace("COMMIT;", "")
+            sql_exec = (
+                MIGRATION_SQL.read_text(encoding="utf-8")
+                .replace("wat_evidence.", f"{legacy_stage}.")
+                .replace("'wat_evidence.", f"'{legacy_stage}.")
+                .replace("SCHEMA wat_evidence", f"SCHEMA {legacy_stage}")
+                .replace("conversation_sync.", f"{tmp_dst_schema}.")
+                .replace("'conversation_sync.", f"'{tmp_dst_schema}.")
+                .replace("BEGIN;", "")
+                .replace("COMMIT;", "")
+            )
 
             with psycopg.connect(dsn) as conn:
-                # Run twice to verify strict idempotency.
+                # Run twice to verify strict idempotency and bidirectional parity assertions.
                 conn.execute(sql_exec)
                 conn.execute(sql_exec)
+                # Confirm PUBLIC has zero schema/table access to staging schema.
+                self.assertFalse(
+                    conn.execute(
+                        "SELECT has_schema_privilege('public', %s, 'USAGE')", (legacy_stage,)
+                    ).fetchone()[0]
+                )
+                self.assertFalse(
+                    conn.execute(
+                        "SELECT has_table_privilege('public', %s, 'SELECT')",
+                        (f"{legacy_stage}.wat_conversation",),
+                    ).fetchone()[0]
+                )
 
             dst_journal = PostgresJournal(dsn, tmp_dst_schema)
             try:
                 self.assertEqual(dst_journal.head(CID), expected_head)
                 self.assertEqual(dst_journal.delta(CID, 0, expected_head), expected_delta)
+                self.assertEqual(dst_journal.history(CID, first_msg_id), expected_history)
             finally:
                 dst_journal.close()
         finally:
             src_journal.close()
             with psycopg.connect(dsn) as conn:
-                for sch in (tmp_src_schema, tmp_dst_schema):
+                for sch in (tmp_src_schema, tmp_dst_schema, legacy_stage):
                     conn.execute(f"DROP SCHEMA IF EXISTS {sch} CASCADE")
-                if "legacy_stage" in locals():
-                    conn.execute(f"DROP SCHEMA IF EXISTS {legacy_stage} CASCADE")
+
+
+def json_first_msg(delta: dict) -> str:
+    import json
+
+    return json.loads(delta["body"])["events"][0]["payload"]["message_id"]

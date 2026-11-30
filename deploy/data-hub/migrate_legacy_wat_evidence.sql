@@ -2,9 +2,10 @@
 -- into the fresh `conversation_sync` schema inside the candidate database.
 --
 -- Safety guarantees:
--- 1. Never renames or drops any existing database or volume.
+-- 1. Never renames or drops any existing database, schema, or volume.
 -- 2. Preserves every UUID, sequence, revision, JSONB payload, digest, and receipt verbatim.
--- 3. Executes inside a single transaction and aborts on any count/metric mismatch.
+-- 3. Verifies exact row counts AND bidirectional row/payload parity across all 14 tables.
+-- 4. Revokes staging schema/table access from PUBLIC and `conversation_app` runtime role.
 --
 -- Precondition (run as conversation_owner after protected pg_dump from old DB):
 --   pg_restore --no-owner --no-privileges -U conversation_owner -d conversation_sync legacy.dump
@@ -113,26 +114,44 @@ DECLARE
     ];
     src_cnt bigint;
     dst_cnt bigint;
+    missing_cnt bigint;
+    extra_cnt bigint;
     i int;
-    src_sig jsonb;
-    dst_sig jsonb;
 BEGIN
     FOR i IN 1..array_length(pairs, 1) LOOP
         EXECUTE format('SELECT count(*) FROM wat_evidence.%I', pairs[i][1]) INTO src_cnt;
         EXECUTE format('SELECT count(*) FROM conversation_sync.%I', pairs[i][2]) INTO dst_cnt;
-        IF dst_cnt < src_cnt THEN
-            RAISE EXCEPTION 'row count mismatch for % -> % (% < %)', pairs[i][1], pairs[i][2], dst_cnt, src_cnt;
+        IF dst_cnt <> src_cnt THEN
+            RAISE EXCEPTION 'row count mismatch for % -> % (% <> %)', pairs[i][1], pairs[i][2], dst_cnt, src_cnt;
+        END IF;
+
+        EXECUTE format(
+            'SELECT count(*) FROM (SELECT * FROM wat_evidence.%I EXCEPT ALL SELECT * FROM conversation_sync.%I) d',
+            pairs[i][1], pairs[i][2]
+        ) INTO missing_cnt;
+        IF missing_cnt <> 0 THEN
+            RAISE EXCEPTION 'forward payload parity mismatch for % -> % (% rows missing)', pairs[i][1], pairs[i][2], missing_cnt;
+        END IF;
+
+        EXECUTE format(
+            'SELECT count(*) FROM (SELECT * FROM conversation_sync.%I EXCEPT ALL SELECT * FROM wat_evidence.%I) d',
+            pairs[i][2], pairs[i][1]
+        ) INTO extra_cnt;
+        IF extra_cnt <> 0 THEN
+            RAISE EXCEPTION 'reverse payload parity mismatch for % -> % (% unexpected rows)', pairs[i][1], pairs[i][2], extra_cnt;
         END IF;
     END LOOP;
+END
+$$;
 
-    SELECT coalesce(jsonb_agg(jsonb_build_array(id, revision, command_count, event_count, journal_bytes) ORDER BY id), '[]'::jsonb)
-    INTO src_sig FROM wat_evidence.wat_conversation;
-
-    SELECT coalesce(jsonb_agg(jsonb_build_array(id, revision, command_count, event_count, journal_bytes) ORDER BY id), '[]'::jsonb)
-    INTO dst_sig FROM conversation_sync.conversation;
-
-    IF NOT (dst_sig @> src_sig) THEN
-        RAISE EXCEPTION 'conversation header parity check failed';
+-- Ensure legacy staging schema and tables remain inaccessible to PUBLIC and runtime app role.
+REVOKE ALL ON SCHEMA wat_evidence FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA wat_evidence FROM PUBLIC;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'conversation_app') THEN
+        EXECUTE 'REVOKE ALL ON SCHEMA wat_evidence FROM conversation_app';
+        EXECUTE 'REVOKE ALL ON ALL TABLES IN SCHEMA wat_evidence FROM conversation_app';
     END IF;
 END
 $$;

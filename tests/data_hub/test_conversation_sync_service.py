@@ -178,7 +178,7 @@ class PostgresFixture(unittest.TestCase):
         with psycopg.connect(self.dsn) as conn:
             conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
             conn.execute(sql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(sql.Identifier(self.schema)))
-            conn.execute(Path(__file__).resolve().parents[2] / "deploy" / "data-hub" / "postgres_schema.sql".read_text(encoding="utf-8"))
+            conn.execute((Path(__file__).resolve().parents[2] / "deploy" / "data-hub" / "postgres_schema.sql").read_text(encoding="utf-8"))
         self.addCleanup(self.drop_schema)
         self.addCleanup(self.store.close)
 
