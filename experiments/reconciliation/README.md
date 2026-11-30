@@ -91,3 +91,11 @@ migration and recovery must be explicitly qualified. No original media bytes
 are included in supported worker requests; intentionally encoding arbitrary
 binary into a text field is outside this guarantee. Actual host ingress,
 credential management, restore and consumer acceptance remain separate gates.
+
+## Machine-to-machine ingress
+For a dedicated Cloudflare Access Service Auth application, set the paired
+WAT_CF_ACCESS_CLIENT_ID and WAT_CF_ACCESS_CLIENT_SECRET through the protected
+client environment. Both CLI entrypoints use them alongside the independent
+WAT bearer token. HTTPS required; redirects are refused. Never reuse management
+credentials. Actual edge/origin authentication, TLS and receiver paths must be
+verified before use.

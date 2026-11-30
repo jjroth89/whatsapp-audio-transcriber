@@ -89,15 +89,32 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self, endpoint, token):
+    def __init__(self, endpoint, token, *, access_client_id=None, access_client_secret=None):
         url = urlsplit(endpoint)
         if (url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1"))) or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError("HTTPS required except explicit loopback test endpoint")
         if not token or "\n" in token or "\r" in token:
             raise ValueError("missing or invalid token")
+        if (access_client_id is None) != (access_client_secret is None):
+            raise ValueError("both Access credentials required")
+        if access_client_id is not None:
+            if url.scheme != "https":
+                raise ValueError("Access credentials require HTTPS")
+            for value in (access_client_id, access_client_secret):
+                if not value or len(value) > 4096 or any(not 33 <= ord(ch) <= 126 for ch in value):
+                    raise ValueError("invalid Access credential")
+        self._access_headers = {} if access_client_id is None else {
+            "CF-Access-Client-Id": access_client_id,
+            "CF-Access-Client-Secret": access_client_secret}
         self.endpoint = endpoint.rstrip("/")
         self.token = token
         self.opener = build_opener(NoRedirect())
+
+    @classmethod
+    def from_env(cls):
+        return cls(os.environ["WAT_EVIDENCE_URL"], os.environ["WAT_EVIDENCE_TOKEN"],
+                   access_client_id=os.environ.get("WAT_CF_ACCESS_CLIENT_ID"),
+                   access_client_secret=os.environ.get("WAT_CF_ACCESS_CLIENT_SECRET"))
 
     def request(self, cid, suffix, payload=None):
         cid = str(UUID(cid))
@@ -105,7 +122,7 @@ class Client:
         body = None if payload is None else canonical(payload).encode("utf-8")
         if body is not None and len(body) > MAX_BODY:
             raise ValueError("request exceeds bound")
-        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/json"}
+        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/json", **self._access_headers}
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
@@ -261,7 +278,7 @@ def main():
             write_once(args.out, canonical(pending))
             print("Prepared text-only proposal; not committed.")
             return
-        client = Client(os.environ["WAT_EVIDENCE_URL"], os.environ["WAT_EVIDENCE_TOKEN"])
+        client = Client.from_env()
         if args.command == "submit":
             if args.pending.stat().st_size > MAX_BODY:
                 raise ValueError("pending proposal exceeds bound")

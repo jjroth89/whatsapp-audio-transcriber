@@ -223,7 +223,7 @@ def main():
         processors = NativeProcessors(model_dir=args.stt_model_dir, ocr=args.ocr,
             device=args.device, compute_type=args.compute_type, batch_size=args.batch_size,
             beam_size=args.beam_size, language=args.language, prompt=prompt)
-        client = Client(os.environ["WAT_EVIDENCE_URL"], os.environ["WAT_EVIDENCE_TOKEN"])
+        client = Client.from_env()
         print(canonical(process_pending(client, pending, args.media_dir, args.stage_dir, processors, args.retry_tag)))
     except Exception as exc:
         parser.exit(1, f"Extraction worker failed: {type(exc).__name__}\n")
