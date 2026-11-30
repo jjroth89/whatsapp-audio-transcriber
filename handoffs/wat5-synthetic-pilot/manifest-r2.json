@@ -1,0 +1,128 @@
+{
+  "schema": "wat5-pilot-handoff-r2",
+  "scope": "synthetic-only; fresh isolated deployment; no original media or archive bytes may reach host",
+  "repository": "jjroth89/whatsapp-audio-transcriber",
+  "runtime_commit": "9fa71b58594eb5109bb68f6f3f8e85877c8c1f82",
+  "consensus_ci": "https://github.com/jjroth89/whatsapp-audio-transcriber/actions/runs/46361136625",
+  "consensus_record": "https://github.com/jjroth89/whatsapp-audio-transcriber/issues/5#issuecomment-7268829147",
+  "runtime_files_git_blob_sha": {
+    ".github/workflows/evidence-service-integration.yml": "f60dcd12f34b17fc3631b3c5a7cdbaf9ae64ecb3",
+    "experiments/reconciliation/Dockerfile": "4058f1ff4f18f097b21ec320d26efbc63e30f13f",
+    "experiments/reconciliation/README.md": "0b7bdf199f9dc4ba5db7a7aca7b5017c5538fb91",
+    "experiments/reconciliation/bootstrap-db.sh": "89b3b12f918671df7519e5a6f14d092f29a4a9b6",
+    "experiments/reconciliation/ci_compose_smoke.py": "39b02e0232d72d536525d444318e7143c54e6568",
+    "experiments/reconciliation/compose.pilot.yml": "0e6e2eb8e77a350300320ec191c3ec72d4d5bae3",
+    "experiments/reconciliation/delta_artifact.py": "981c304634abec3add53293c2ef3d4ca3d6df740",
+    "experiments/reconciliation/evidence_api.py": "fee3dd66735a05ac2f324e7861a39abd5529fc8d",
+    "experiments/reconciliation/local_extract.py": "9a9f5ff19c006963aad06598970c01f396129d65",
+    "experiments/reconciliation/local_sync.py": "8cfa038197d851883697ce42c53abdf4ea041032",
+    "experiments/reconciliation/materialized_state.py": "626d89becff9c9949b8f4cc22e09ff2a433b2f71",
+    "experiments/reconciliation/native_extraction.py": "c245bbe3dd2984d85c673caa747571e8f26f24e8",
+    "experiments/reconciliation/postgres_journal.py": "0860d73dead4b8cd5c290602406369cb9a8a9a0a",
+    "experiments/reconciliation/postgres_schema.sql": "d6ea5b4f8a8bca2951ec13830595f7cdb4a6b0f0",
+    "experiments/reconciliation/requirements-service.txt": "435e83d129039e40206d1c086f342594f645612e",
+    "experiments/reconciliation/test_materialized.py": "7579a99ed9eaadf341bc1f8bca1498fd23cc302d",
+    "experiments/reconciliation/windowed_reconciliation.py": "2f16f6186aeedf7734b331d8d3aa5aaaac05d65c",
+    "src/whatsapp_transcriber/parser.py": "c2d75d8837b9a3807fbe37d0ab203999443344e1",
+    "experiments/reconciliation/test_access_client.py": "4a3400a133b59790f189b6e6c045af441ad886db"
+  },
+  "fixture_files_git_blob_sha": {
+    "fixture-a.txt": "fb38d431f3c35f14dc22abea7f2b209339d67cb4",
+    "fixture-b.txt": "7ca6ef84f85b6144d2a610c169819eb5ee86361a",
+    "generate_fixture_media.py": "6098036f5ae4d8b76e7e4f7a5923235aaa88a4f2"
+  },
+  "pinned_images": {
+    "python": "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+    "postgres": "postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a"
+  },
+  "observed_service_versions": {
+    "postgres": "16.16",
+    "psycopg": "3.3.9",
+    "psycopg_pool": "3.3.3",
+    "fastapi": "0.165.0",
+    "uvicorn": "0.55.0"
+  },
+  "expected": {
+    "initial_import": {
+      "base": 0,
+      "target": 1,
+      "new_ids": 5,
+      "matches": 0,
+      "conflicts": 0,
+      "distinct_duplicate_occurrences": 2
+    },
+    "after_initial_ocr": {
+      "head": 2,
+      "computed": 1,
+      "successful": 1,
+      "extractions": 1
+    },
+    "replay": {
+      "head": 2,
+      "new_events": 0,
+      "computed": 0
+    },
+    "updated_import": {
+      "base": 2,
+      "target": 3,
+      "new_ids": 2,
+      "matches": 5,
+      "conflicts": 0
+    },
+    "after_updated_ocr": {
+      "head": 4,
+      "computed": 0,
+      "new_occurrence_cache_hit": 1,
+      "extractions": 1,
+      "attachment_occurrences": 2
+    },
+    "incremental_delta": {
+      "base": 2,
+      "target": 4,
+      "events": 3,
+      "kinds": [
+        "new",
+        "new",
+        "enrichment"
+      ],
+      "extractions": 1,
+      "required_facts": [
+        "R$ 120,00",
+        "somente após receber a nota fiscal",
+        "R$ 2.375,19",
+        "Nao cumulativa."
+      ],
+      "not_a_new_event": [
+        "Proponho R$ 100,00.",
+        "Ainda não recebi a nota fiscal."
+      ]
+    },
+    "full_history": {
+      "head": 4,
+      "canonical_messages": 7,
+      "immutable_events": 9,
+      "successful_extractions": 1
+    }
+  },
+  "limitations": [
+    "Actual dedicated Cloudflare Access route, origin isolation, protected credentials, recovery and receiver access remain deployment gates.",
+    "Use fresh scoped tokens, never management or CI fixture credentials."
+  ],
+  "original_consensus_commit": "d17ed29c76914033a7d26b05d4a525bbc16390dc",
+  "fixture_validation": {
+    "operator_reported_identical_pdf_sha256": "d598fea7d477f344206447344f6e2126783cb992dab5eb9ccc8ad10d25944c1b",
+    "status": "OP-01 locally generated, no original bytes transferred"
+  },
+  "ingress": {
+    "proposed_hostname": "wat-evidence.miceliodigital.com",
+    "existing_tunnel": "mas-coolify-tunnel",
+    "edge_policy": "dedicated Service Auth only, per-client pilot tokens, no Bypass/Allow fallback",
+    "client_environment": [
+      "WAT_EVIDENCE_URL",
+      "WAT_EVIDENCE_TOKEN",
+      "WAT_CF_ACCESS_CLIENT_ID",
+      "WAT_CF_ACCESS_CLIENT_SECRET"
+    ],
+    "runtime_ci_tests_per_arch": 62
+  }
+}
