@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 from dataclasses import dataclass
+from contextlib import asynccontextmanager
 from hashlib import sha256
 from uuid import UUID
 
@@ -82,7 +83,17 @@ async def _body(request):
 
 
 def create_app(journal, grants):
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app):
+        if hasattr(journal,"open"):
+            await run_in_threadpool(journal.open)
+        try:
+            yield
+        finally:
+            if hasattr(journal,"close"):
+                await run_in_threadpool(journal.close)
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
     grants = tuple(grants)
     if not grants:
         raise ValueError("explicit grants required")
@@ -156,10 +167,16 @@ def create_app(journal, grants):
         return JSONResponse({"conversation_id": cid, "revision": latest}, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/conversations/{cid}/delta")
-    async def delta(cid: str, request: Request, base: int, target: int | None = None, format: str = "json"):
+    async def delta(cid: str, request: Request, base: int, target: int | None = None, format: str = "json", after_sequence: int | None = None, limit: int | None = None):
         cid, _ = authorize(request, cid, "read")
         if format not in ("json", "markdown"):
             raise HTTPException(400, "unknown format")
+        if after_sequence is not None or limit is not None:
+            if format != "json":
+                raise HTTPException(400,"paged delta requires JSON; render verified pages locally")
+            result = await call(journal.delta_page,cid,base,target,0 if after_sequence is None else after_sequence,
+                                1000 if limit is None else limit)
+            return JSONResponse(result,headers={"Cache-Control":"no-store","X-WAT-Delta-SHA256":result["range_sha256"]})
         result = await call(journal.delta, cid, base, target)
         headers = {"Cache-Control": "no-store", "X-WAT-Delta-SHA256": result["sha256"]}
         if format == "markdown":

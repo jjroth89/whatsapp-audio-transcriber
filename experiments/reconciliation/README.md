@@ -10,7 +10,9 @@ and hashes are persisted. Do not send encoded original files in text fields.
 ## Run the existing synthetic acceptance suite
 The branch-only GitHub Actions integration uses a disposable PostgreSQL 16 DB,
 actual HTTP client, native PDF extraction, and a synthetic cache fixture. It
-fails on any skipped test. No production DB or credentials are used. For local
+fails on any skipped test. CI also runs a 5,100-operation mixed import/enrich/ack
+benchmark with independent Ledger parity, native amd64/ARM64 container smoke,
+restricted database roles, and a disposable pg_dump/pg_restore drill. No production DB or credentials are used. For local
 tests use an explicitly disposable WAT_TEST_DSN (never the Coolify control DB),
 Python 3.12, requirements-service.txt, httpx and pypdf. Set PYTHONPATH to src
 and run python -m unittest discover -s experiments/reconciliation -v.
@@ -36,6 +38,12 @@ hits. An explicit retry tag is required to retry a confirmed nonsuccess attempt.
 Videos and unsupported document formats remain metadata-only in this pilot.
 Keep pending and staged proposals until their exact receipts are verified.
 Generated deltas do not advance consumer acknowledgments automatically.
+For larger ranges use local_sync.py fetch-pages --conversation UUID --base REV
+--target TARGET --page-size 1000 --out-dir LOCAL_DIRECTORY. Each page has its
+own SHA-256 and an immutable whole-range SHA-256; the local verifier streams
+all events and deduplicated extraction records to validate that full hash.
+The range-manifest.json appears only after complete verification. A consumer
+ack must reference the full range hash, never a page hash. No automatic ack.
 
 The read-only API exposes head, revision-range delta (JSON or Markdown), and
 exact canonical message history with linked extraction evidence. Full-text
@@ -52,19 +60,34 @@ an approved protected channel and supply the restricted DSN, owner DB password,
 and high-entropy scoped token hashes. Do not expose the DB. Do not reuse the
 Coolify internal DB. Use approved private ingress and TLS only.
 
-CI tests this Compose candidate on an ephemeral x86_64 runner. Before any
+CI tests this Compose candidate on ephemeral native x86_64 and ARM64 runners.
+Python and PostgreSQL base images are pinned by multi-architecture digest. Before any
 Coolify provisioning: qualify exact ARM64 image digests/versions, current
 capacity, backup/restore, role privileges and supported ChatGPT Desktop/Hermes
 access; obtain explicit owner production authorization. No live data.
 
 ## Known bounds
-This is a bounded pilot: PostgreSQL writes replay the immutable journal under
-a conversation row lock, verify the event/extraction projection, and commit
-atomically. Reads use indexed committed event/cache projections. Caps:
-2,000 journal operations, 64 MiB aggregate command JSON, 100,000 history
-events per conversation, 20,000 events per requested delta, 1,000 observations
-per timestamp minute. Source export absence never deletes a message. Matching
-is conservative, not proof of identity; ambiguities need explicit owner
-resolution. Journal replay cost and repeated source text in import proposals
-must be addressed before a large live corpus. No claims of general production
-scale or proof against intentionally encoded binary data in arbitrary text.
+This is a bounded pilot with materialized message/version, import key/link,
+conflict, extraction link/request, consumer checkpoint and acknowledgment
+tables alongside the append-only operation/event audit. The application role
+has no DELETE or UPDATE on immutable audit/version tables. A conversation row
+lock protects one atomic write; exact operation receipts are indexed. Imports
+read overlapping timestamp windows plus a tail sentinel, enrich/resolve use
+indexed identities, and ack streams the exact selected immutable range hash.
+Full command history is not replayed on writes. The former 2,000-command and
+64 MiB journal caps are removed; capacity still depends on actual host storage,
+load and backup policy. Existing source observations remain immutable in the
+journal, including overlapping exports; the API returns only requested deltas.
+Request size is bounded (16 MiB), page content is bounded (24 MiB canonical
+records, 1,000 events by default, max 20,000), and individual timestamp-minute
+alignment retains its 1,000-observation bound. The pool defaults to 1–5
+connections, with a 5s acquisition timeout, 3s lock timeout and 10s statement
+timeout. Large full-range hashes still cost O(selected events and evidence).
+Choose bounded revision ranges; use explicit pagination for large responses.
+No automatic merge/revision of ambiguous identity or deletion by absence.
+This fresh-schema pilot has no migration for any previously persisted pilot
+database; no such live database is authorized or known to exist. Production
+migration and recovery must be explicitly qualified. No original media bytes
+are included in supported worker requests; intentionally encoding arbitrary
+binary into a text field is outside this guarantee. Actual host ingress,
+credential management, restore and consumer acceptance remain separate gates.

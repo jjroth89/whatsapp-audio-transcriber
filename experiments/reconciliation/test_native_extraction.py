@@ -193,6 +193,7 @@ class DurableExtractionTests(PostgresFixture):
                     reader.cache(CID,key(content=sha256_file(root/"A.opus")))
             # Reopen DB and use a fresh HTTP worker and stage. New occurrence, same bytes.
             reopened=PostgresJournal(self.dsn,self.schema)
+            self.addCleanup(reopened.close)
             with live_server(reopened) as (client,reader):
                 chat.write_text(text+"\n01/01/2026, 10:03 - Ana: C.opus (arquivo anexado)",encoding="utf-8")
                 p2=FixtureProcessors()

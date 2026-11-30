@@ -180,6 +180,7 @@ class PostgresFixture(unittest.TestCase):
             conn.execute(sql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(sql.Identifier(self.schema)))
             conn.execute(Path(__file__).with_name("postgres_schema.sql").read_text(encoding="utf-8"))
         self.addCleanup(self.drop_schema)
+        self.addCleanup(self.store.close)
 
     def drop_schema(self):
         import psycopg
@@ -193,6 +194,7 @@ class PostgresTests(PostgresFixture):
         p = proposal(A)
         first = self.store.apply(CID, p)
         reopened = PostgresJournal(self.dsn, self.schema)
+        self.addCleanup(reopened.close)
         self.assertEqual(reopened.apply(CID, p), first)
         self.assertEqual(reopened.head(CID), 1)
         reopened.apply(CID, proposal(B, 1, "import-2"))

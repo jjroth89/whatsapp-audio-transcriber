@@ -86,3 +86,126 @@ def render_markdown(delta):
         lines.append("[X" + rec["attempt_id"] + "] " + record(rec))
     lines.extend(["~~~", ""])
     return "\n".join(lines)
+
+
+def _canonical(value):
+    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
+
+
+def _page_delta(page):
+    body=_canonical({"schema":"synthetic-delta-r2","conversation_id":page["conversation_id"],
+        "base_revision":page["base"],"target_revision":page["target"],
+        "events":page["events"],"extractions":page["extractions"]})
+    return {"base":page["base"],"target":page["target"],"body":body,
+            "sha256":sha256(body.encode("utf-8")).hexdigest()}
+
+
+def validate_page(page,cid=None,base=None,target=None,after=0):
+    import re
+    keys={"schema","conversation_id","base","target","after_sequence","has_more",
+          "next_after_sequence","events","extractions","range_sha256","sha256"}
+    if type(page) is not dict or set(page)!=keys or page["schema"]!="delta-page-r1":
+        raise ValueError("invalid delta page")
+    if digest({k:v for k,v in page.items() if k!="sha256"})!=page["sha256"]:
+        raise ValueError("page digest mismatch")
+    if type(page["range_sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}",page["range_sha256"]):
+        raise ValueError("invalid range digest")
+    if type(page["after_sequence"]) is not int or page["after_sequence"]!=after or after<0 or type(page["has_more"]) is not bool:
+        raise ValueError("unexpected page cursor")
+    data=validate_delta(_page_delta(page),cid,base,target)
+    events=data["events"]
+    if after and (not events or events[0]["sequence"]!=after+1):
+        raise ValueError("noncontiguous page")
+    nxt=page["next_after_sequence"]
+    if page["has_more"]:
+        if not events or type(nxt) is not int or nxt!=events[-1]["sequence"]:
+            raise ValueError("invalid next cursor")
+    elif nxt is not None:
+        raise ValueError("unexpected final cursor")
+    return data
+
+
+class RangeVerifier:
+    """Verify full legacy range hash over ordered pages without loading whole range.
+
+    Local temporary storage contains derived JSON text only, never originals.
+    Do not acknowledge until finish() returns a verified range digest.
+    """
+    def __init__(self,cid,base,target=None):
+        self.cid=str(UUID(cid))
+        self.base=base
+        self.target=target
+        self.after=0
+        self.range_sha=None
+        self.final=False
+        self.count=0
+        self.ids=set()
+        self.events_hash=sha256()
+        self._temp=None
+
+    def __enter__(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        self._temp=TemporaryDirectory(prefix="wat-range-")
+        self.root=Path(self._temp.name)
+        return self
+
+    def __exit__(self,*args):
+        self._temp.cleanup()
+
+    def accept(self,page):
+        if self.final:
+            raise ValueError("page after end of range")
+        data=validate_page(page,self.cid,self.base,self.target,self.after)
+        if self.range_sha is None:
+            self.target=page["target"]
+            self.range_sha=page["range_sha256"]
+            self.events_hash.update(('{"base_revision":'+_canonical(self.base)+',"conversation_id":'+
+                _canonical(self.cid)+',"events":[').encode("utf-8"))
+        elif page["range_sha256"]!=self.range_sha:
+            raise ValueError("range changed during pagination")
+        for event in data["events"]:
+            if self.count:
+                self.events_hash.update(b",")
+            self.events_hash.update(_canonical(event).encode("utf-8"))
+            self.count+=1
+        for rec in data["extractions"]:
+            aid=str(UUID(rec["attempt_id"]))
+            path=self.root/aid
+            content=_canonical(rec).encode("utf-8")
+            if aid in self.ids:
+                if path.read_bytes()!=content:
+                    raise ValueError("inconsistent extraction across pages")
+            else:
+                with path.open("xb") as out:
+                    out.write(content)
+                self.ids.add(aid)
+        if page["has_more"]:
+            self.after=page["next_after_sequence"]
+        else:
+            self.final=True
+
+    def finish(self):
+        if not self.final or self.range_sha is None:
+            raise ValueError("incomplete range")
+        h=self.events_hash.copy()
+        h.update(b'],"extractions":[')
+        for i,aid in enumerate(sorted(self.ids)):
+            if i:
+                h.update(b",")
+            h.update((self.root/aid).read_bytes())
+        h.update(('],"schema":"synthetic-delta-r2","target_revision":'+_canonical(self.target)+'}').encode("utf-8"))
+        if h.hexdigest()!=self.range_sha:
+            raise ValueError("full range digest mismatch")
+        return {"conversation_id":self.cid,"base":self.base,"target":self.target,
+                "range_sha256":self.range_sha,"event_count":self.count,
+                "extraction_count":len(self.ids)}
+
+
+def render_page(page):
+    validate_page(page,after=page["after_sequence"])
+    header = "# Paginated evidence — partial view\n\n"
+    header += "Range SHA-256: " + page["range_sha256"] + "\n\n"
+    header += "Cursor: " + str(page["after_sequence"]) + "; more pages: " + str(page["has_more"]).lower() + ". "
+    header += "This page alone does not establish full-range completeness. Use the verified range manifest.\n\n"
+    return header+render_markdown(_page_delta(page))

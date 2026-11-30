@@ -1,24 +1,21 @@
-"""Bounded PostgreSQL-backed transaction journal using the tested ledger oracle.
-
-Experimental: replay is O(number of commands) on writes, capped explicitly.
-Reads use the indexed committed event stream. No production deployment implied.
-The journal is authoritative; every mutation and derived event is one DB transaction.
-"""
+"""Materialized transactional evidence state plus append-only audit journal."""
 import json
 import re
 from dataclasses import asdict, is_dataclass, fields
 from hashlib import sha256
 from uuid import UUID
+from contextlib import contextmanager
+from threading import Lock
+from materialized_state import StateTransaction
 
 from ledger_spike import Ledger
 from windowed_reconciliation import Observation, PARSER_PROJECTION
 from native_extraction import normalize_key, normalize_result
 
-MAX_COMMANDS = 2000
-MAX_JOURNAL_BYTES = 64 * 1024 * 1024
-MAX_HISTORY_EVENTS = 100000
 MAX_BODY = 16 * 1024 * 1024
 MAX_DELTA_EVENTS = 20000
+MAX_PAGE_BYTES = 24 * 1024 * 1024
+MAX_PAGE_EVENTS = 1000
 
 
 def canonical(value):
@@ -133,98 +130,117 @@ def delta_body(conversation_id, base, target, rows, extractions=()):
             "sha256": sha256(body.encode("utf-8")).hexdigest()}
 
 
+def event_record(row):
+    seq, rev, kind, payload = row
+    return {"sequence":seq,"revision":rev,"kind":kind,"payload":payload}
+
+
+def range_digest(conn, cid, base, target):
+    """Stream the exact canonical r2 full-range bytes; bounded client memory.
+
+    No historical commands are replayed. Cost is proportional to the selected
+    range, including distinct referenced extraction evidence, not lifetime state.
+    """
+    h = sha256()
+    def add(s):
+        h.update(s.encode("utf-8"))
+    add('{"base_revision":'+canonical(base)+',"conversation_id":'+canonical(cid)+',"events":[')
+    with conn.cursor(name="wat_digest_events") as cur:
+        cur.itersize = 8
+        cur.execute("SELECT sequence,revision,kind,payload FROM wat_event "
+                    "WHERE conversation_id=%s AND revision>%s AND revision<=%s ORDER BY sequence",
+                    (cid,base,target))
+        first=True
+        for row in cur:
+            if not first:
+                add(",")
+            first=False
+            add(canonical(event_record(row)))
+    add('],"extractions":[')
+    with conn.cursor(name="wat_digest_extractions") as cur:
+        cur.itersize = 2
+        cur.execute("SELECT x.record FROM (SELECT DISTINCT (payload->>'attempt_id')::uuid AS aid "
+                    "FROM wat_event WHERE conversation_id=%s AND revision>%s AND revision<=%s "
+                    "AND kind='enrichment') r LEFT JOIN wat_extraction x "
+                    "ON x.conversation_id=%s AND x.attempt_id=r.aid ORDER BY r.aid",(cid,base,target,cid))
+        first=True
+        for (record,) in cur:
+            if record is None:
+                raise RuntimeError("missing extraction evidence")
+            if not first:
+                add(",")
+            first=False
+            add(canonical(record))
+    add('],"schema":"synthetic-delta-r2","target_revision":'+canonical(target)+'}')
+    return h.hexdigest()
+
+
 class PostgresJournal:
-    def __init__(self, dsn, schema="wat_evidence"):
+    def __init__(self, dsn, schema="wat_evidence", *, min_size=1, max_size=5,
+                 pool_timeout=5, lock_timeout_ms=3000, statement_timeout_ms=10000):
         if not re.fullmatch("[a-z][a-z0-9_]{0,62}", schema):
             raise ValueError("invalid trusted schema")
-        self.dsn = dsn
-        self.schema = schema
+        if not 0<=min_size<=max_size<=10 or max_size<1:
+            raise ValueError("invalid pool bounds")
+        if any(type(v) is not int or not 1<=v<=60000 for v in (lock_timeout_ms,statement_timeout_ms)):
+            raise ValueError("invalid DB timeout")
+        from psycopg_pool import ConnectionPool
+        self.dsn,self.schema=dsn,schema
+        self.lock_timeout_ms,self.statement_timeout_ms=lock_timeout_ms,statement_timeout_ms
+        self._open_lock=Lock()
+        self._opened=False
+        self.pool=ConnectionPool(dsn, kwargs={"connect_timeout":5}, min_size=min_size,
+            max_size=max_size, timeout=pool_timeout, max_waiting=20, open=False)
 
+    def open(self):
+        with self._open_lock:
+            if not self._opened:
+                self.pool.open(wait=True,timeout=5)
+                self._opened=True
+
+    def close(self):
+        with self._open_lock:
+            if self._opened:
+                self.pool.close()
+                self._opened=False
+
+    @contextmanager
     def connect(self):
-        # Optional service dependency, never imported by standalone transcriber.
-        import psycopg
         from psycopg import sql
-        conn = psycopg.connect(self.dsn, connect_timeout=5)
-        try:
-            conn.execute(sql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(
-                sql.Identifier(self.schema)))
-            return conn
-        except BaseException:
-            conn.close()
-            raise
-
-    def _replay(self, conn, cid, expected_revision, expected_count, event_count):
-        if expected_count > MAX_COMMANDS:
-            raise RuntimeError("journal exceeds qualified replay bound")
-        ledger = Ledger(cid)
-        commands = conn.execute(
-            "SELECT ordinal, digest, operation, receipt_sha256, receipt "
-            "FROM wat_command WHERE conversation_id=%s ORDER BY ordinal", (cid,)).fetchall()
-        if len(commands) != expected_count:
-            raise RuntimeError("journal count mismatch")
-        for ordinal, (stored_ordinal, stored_digest, op, receipt_hash, receipt) in enumerate(commands, 1):
-            if stored_ordinal != ordinal or digest(op) != stored_digest:
-                raise RuntimeError("journal integrity mismatch")
-            result = execute(ledger, normalized_operation(op))
-            if digest(result) != receipt_hash or result != receipt:
-                raise RuntimeError("journal replay diverged")
-        expected = ledger.delta(0).events
-        stored = conn.execute("SELECT sequence, revision, kind, payload FROM wat_event "
-            "WHERE conversation_id=%s ORDER BY sequence", (cid,)).fetchall()
-        if ledger.revision != expected_revision or len(expected) != event_count:
-            raise RuntimeError("journal state mismatch")
-        if stored != [(e.sequence, e.revision, e.kind, json.loads(e.payload)) for e in expected]:
-            raise RuntimeError("event projection diverged")
-        extractions = conn.execute("SELECT record FROM wat_extraction WHERE conversation_id=%s ORDER BY attempt_id", (cid,)).fetchall()
-        if [r[0] for r in extractions] != list(ledger.extraction_records):
-            raise RuntimeError("extraction projection diverged")
-        return ledger
+        self.open()
+        with self.pool.connection() as conn:
+            conn.execute(sql.SQL("SET LOCAL search_path TO {}, pg_catalog").format(sql.Identifier(self.schema)))
+            conn.execute("SELECT set_config('lock_timeout',%s,true),set_config('statement_timeout',%s,true)",
+                         (str(self.lock_timeout_ms)+"ms",str(self.statement_timeout_ms)+"ms"))
+            yield conn
 
     def apply(self, conversation_id, operation):
-        cid = scope_id(conversation_id)
-        op = normalized_operation(operation)
-        d = digest(op)
+        cid,op=scope_id(conversation_id),normalized_operation(operation)
+        d=digest(op)
         with self.connect() as conn:
-            # No cross-conversation mutation; row lock serializes imports, resolutions, acks.
-            conn.execute("INSERT INTO wat_conversation(id) VALUES (%s) ON CONFLICT DO NOTHING", (cid,))
-            rev, count, seq, journal_bytes = conn.execute(
-                "SELECT revision, command_count, event_count, journal_bytes FROM wat_conversation "
-                "WHERE id=%s FOR UPDATE", (cid,)).fetchone()
-            if journal_bytes > MAX_JOURNAL_BYTES or seq > MAX_HISTORY_EVENTS:
-                raise RuntimeError("journal exceeds qualified resource bound")
-            ledger = self._replay(conn, cid, rev, count, seq)
-            old = conn.execute("SELECT receipt FROM wat_command WHERE conversation_id=%s AND digest=%s",
-                               (cid, d)).fetchone()
+            conn.execute("INSERT INTO wat_conversation(id) VALUES (%s) ON CONFLICT DO NOTHING",(cid,))
+            rev,count,seq,journal_bytes=conn.execute(
+                "SELECT revision,command_count,event_count,journal_bytes FROM wat_conversation "
+                "WHERE id=%s FOR UPDATE",(cid,)).fetchone()
+            old=conn.execute("SELECT receipt_sha256,receipt FROM wat_command WHERE conversation_id=%s AND digest=%s",
+                             (cid,d)).fetchone()
             if old is not None:
-                return old[0]
-            size = len(canonical(op).encode("utf-8"))
-            if count >= MAX_COMMANDS or journal_bytes + size > MAX_JOURNAL_BYTES:
-                raise ValueError("journal capacity reached; migration required")
-            prior_attempts = {r["attempt_id"] for r in ledger.extraction_records}
-            result = execute(ledger, op)
-            new_events = ledger.delta(rev).events
-            if seq + len(new_events) > MAX_HISTORY_EVENTS:
-                raise ValueError("event capacity reached; migration required")
-            if new_events and new_events[0].sequence != seq + 1:
-                raise RuntimeError("noncontiguous event sequence")
-            for e in new_events:
-                conn.execute("INSERT INTO wat_event(conversation_id,sequence,revision,kind,payload) "
-                    "VALUES (%s,%s,%s,%s,%s::jsonb)", (cid, e.sequence, e.revision, e.kind, e.payload))
-            for record in ledger.extraction_records:
-                if record["attempt_id"] not in prior_attempts:
-                    conn.execute("INSERT INTO wat_extraction(conversation_id,attempt_id,key_sha256,status,record) "
-                        "VALUES (%s,%s,%s,%s,%s::jsonb)", (cid, record["attempt_id"], record["key_sha256"],
-                        record["result"]["status"], canonical(record)))
+                if digest(old[1])!=old[0]:
+                    raise RuntimeError("receipt integrity mismatch")
+                return old[1]
+            tx=StateTransaction(conn,cid,rev,seq,canonical,digest,range_digest)
+            result=tx.apply(op)
+            size=len(canonical(op).encode("utf-8"))
             conn.execute("INSERT INTO wat_command(conversation_id,ordinal,digest,operation,receipt_sha256,receipt) "
-                "VALUES (%s,%s,%s,%s::jsonb,%s,%s::jsonb)",
-                (cid, count + 1, d, canonical(op), digest(result), canonical(result)))
-            conn.execute("UPDATE wat_conversation SET revision=%s, command_count=%s, event_count=%s, journal_bytes=%s WHERE id=%s",
-                (ledger.revision, count + 1, seq + len(new_events), journal_bytes + size, cid))
+                         "VALUES (%s,%s,%s,%s::jsonb,%s,%s::jsonb)",
+                         (cid,count+1,d,canonical(op),digest(result),canonical(result)))
+            conn.execute("UPDATE wat_conversation SET revision=%s,command_count=%s,event_count=%s,journal_bytes=%s WHERE id=%s",
+                         (tx.revision,count+1,tx.sequence,journal_bytes+size,cid))
             return result
 
     def ready(self):
         with self.connect() as conn:
-            for name in ("wat_conversation", "wat_command", "wat_event", "wat_extraction"):
+            for name in ("wat_conversation","wat_command","wat_event","wat_extraction","wat_message","wat_message_version","wat_conflict","wat_import","wat_import_key","wat_import_link","wat_extraction_link","wat_enrichment_request","wat_checkpoint","wat_ack"):
                 # Names are fixed code constants, not request input.
                 conn.execute("SELECT 1 FROM " + name + " LIMIT 1").fetchone()
         return True
@@ -257,27 +273,78 @@ class PostgresJournal:
             row = conn.execute("SELECT revision FROM wat_conversation WHERE id=%s", (cid,)).fetchone()
             return row[0] if row else 0
 
+    def _bounds(self, conn, cid, base, target):
+        row=conn.execute("SELECT revision FROM wat_conversation WHERE id=%s",(cid,)).fetchone()
+        latest=row[0] if row else 0
+        target=latest if target is None else revision(target)
+        if not base<=target<=latest:
+            raise ValueError("invalid delta range")
+        return target
+
+    def _page_records(self,conn,cid,base,target,after,limit):
+        if after and not conn.execute("SELECT 1 FROM wat_event WHERE conversation_id=%s AND sequence=%s "
+                    "AND revision>%s AND revision<=%s",(cid,after,base,target)).fetchone():
+            raise ValueError("cursor outside pinned revision range")
+        rows,records=[],{}
+        used=0
+        more=False
+        with conn.cursor(name="wat_page_events") as cur:
+            cur.itersize=4
+            cur.execute("SELECT sequence,revision,kind,payload FROM wat_event WHERE conversation_id=%s "
+                        "AND revision>%s AND revision<=%s AND sequence>%s ORDER BY sequence LIMIT %s",
+                        (cid,base,target,after,limit+1))
+            for row in cur:
+                if len(rows)>=limit:
+                    more=True
+                    break
+                record=None
+                if row[2]=="enrichment" and row[3]["attempt_id"] not in records:
+                    aid=row[3]["attempt_id"]
+                    hit=conn.execute("SELECT record FROM wat_extraction WHERE conversation_id=%s AND attempt_id=%s",(cid,aid)).fetchone()
+                    if not hit:
+                        raise RuntimeError("missing extraction evidence")
+                    record=hit[0]
+                size=len(canonical(event_record(row)).encode("utf-8"))+1
+                if record is not None:
+                    size+=len(canonical(record).encode("utf-8"))+1
+                if used+size>MAX_PAGE_BYTES:
+                    if not rows:
+                        raise ValueError("single evidence event exceeds response bound")
+                    more=True
+                    break
+                rows.append(row)
+                used+=size
+                if record is not None:
+                    records[record["attempt_id"]]=record
+        return rows,[records[k] for k in sorted(records)],more
+
     def delta(self, conversation_id, base, target=None):
-        cid, base = scope_id(conversation_id), revision(base)
+        cid,base=scope_id(conversation_id),revision(base)
         with self.connect() as conn:
-            row = conn.execute("SELECT revision FROM wat_conversation WHERE id=%s", (cid,)).fetchone()
-            latest = row[0] if row else 0
-            target = latest if target is None else revision(target)
-            if not base <= target <= latest:
-                raise ValueError("invalid delta range")
-            rows = conn.execute("SELECT sequence, revision, kind, payload FROM wat_event "
-                "WHERE conversation_id=%s AND revision>%s AND revision<=%s ORDER BY sequence LIMIT %s",
-                (cid, base, target, MAX_DELTA_EVENTS + 1)).fetchall()
-            if len(rows) > MAX_DELTA_EVENTS:
-                raise ValueError("delta too large; request smaller revision range")
-            refs = sorted({payload["attempt_id"] for _, _, kind, payload in rows if kind == "enrichment"})
-            extractions = []
-            if refs:
-                extractions = [r[0] for r in conn.execute("SELECT record FROM wat_extraction "
-                    "WHERE conversation_id=%s AND attempt_id=ANY(%s::uuid[]) ORDER BY attempt_id", (cid, refs)).fetchall()]
-                if [r["attempt_id"] for r in extractions] != refs:
-                    raise RuntimeError("missing extraction evidence")
-            return delta_body(cid, base, target, rows, extractions)
+            target=self._bounds(conn,cid,base,target)
+            rows,records,more=self._page_records(conn,cid,base,target,0,MAX_DELTA_EVENTS)
+            if more:
+                raise ValueError("delta exceeds response bound; request paginated range")
+            return delta_body(cid,base,target,rows,records)
+
+    def delta_page(self,conversation_id,base,target=None,after_sequence=0,limit=MAX_PAGE_EVENTS):
+        cid,base=scope_id(conversation_id),revision(base)
+        after=revision(after_sequence)
+        if type(limit) is not int or not 1<=limit<=MAX_DELTA_EVENTS:
+            raise ValueError("invalid page size")
+        if after and target is None:
+            raise ValueError("continuation requires pinned target")
+        with self.connect() as conn:
+            target=self._bounds(conn,cid,base,target)
+            rows,records,more=self._page_records(conn,cid,base,target,after,limit)
+            # Every page is independently verified. The immutable range hash is
+            # the same as the old unpaginated delta SHA, regardless of page size.
+            page={"schema":"delta-page-r1","conversation_id":cid,"base":base,"target":target,
+                  "after_sequence":after,"has_more":more,
+                  "next_after_sequence":rows[-1][0] if more else None,
+                  "events":[event_record(row) for row in rows],"extractions":records,
+                  "range_sha256":range_digest(conn,cid,base,target)}
+            return {**page,"sha256":digest(page)}
 
     def cache_lookup(self, conversation_id, key_sha256):
         cid, k = scope_id(conversation_id), hash_value(key_sha256)

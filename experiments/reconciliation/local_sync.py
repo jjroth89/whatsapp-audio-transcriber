@@ -17,7 +17,7 @@ from uuid import UUID
 
 from windowed_reconciliation import parse_observations, PARSER_PROJECTION
 from postgres_journal import canonical, digest, normalized_operation, MAX_BODY
-from delta_artifact import validate_delta, render_markdown
+from delta_artifact import validate_delta, render_markdown, RangeVerifier, render_page
 from native_extraction import normalize_key, normalize_result
 
 MAX_RESPONSE = 64 * 1024 * 1024
@@ -199,6 +199,26 @@ class Client:
             raise ValueError("unexpected extraction status")
         return result
 
+    def fetch_pages(self,cid,base,target,output_dir,limit=1000):
+        """Write verified individual pages; publish range manifest only after full digest validation."""
+        output_dir=Path(output_dir)
+        output_dir.mkdir(parents=True,exist_ok=True)
+        with RangeVerifier(cid,base,target) as verifier:
+            page_number=0
+            while not verifier.final:
+                args={"base":base,"after_sequence":verifier.after,"limit":limit}
+                if verifier.target is not None:
+                    args["target"]=verifier.target
+                page=self.request(cid,"delta?"+urlencode(args))
+                verifier.accept(page)
+                page_number+=1
+                stem=f"page-{page_number:06d}"
+                write_once(output_dir/(stem+".json"),canonical(page))
+                write_once(output_dir/(stem+".md"),render_page(page))
+            manifest={**verifier.finish(),"page_count":page_number,"acknowledged":False}
+            write_once(output_dir/"range-manifest.json",canonical(manifest))
+            return manifest
+
     def delta(self, cid, base, target=None):
         args = {"base": base}
         if target is not None:
@@ -228,6 +248,12 @@ def main():
     p.add_argument("--target", type=int)
     p.add_argument("--json-out", type=Path, required=True)
     p.add_argument("--markdown-out", type=Path, required=True)
+    p = sub.add_parser("fetch-pages")
+    p.add_argument("--conversation", required=True)
+    p.add_argument("--base", type=int, required=True)
+    p.add_argument("--target", type=int)
+    p.add_argument("--page-size", type=int, default=1000)
+    p.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "prepare":
@@ -244,6 +270,8 @@ def main():
             print("Commit receipt verified; pending proposal retained.")
         elif args.command == "head":
             print(client.head(args.conversation))
+        elif args.command == "fetch-pages":
+            print(canonical(client.fetch_pages(args.conversation,args.base,args.target,args.out_dir,args.page_size)))
         else:
             result = client.delta(args.conversation, args.base, args.target)
             write_once(args.json_out, canonical(result))
