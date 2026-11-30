@@ -189,6 +189,12 @@ class PostgresJournal:
                 (ledger.revision, count + 1, seq + len(new_events), cid))
             return result
 
+    def head(self, conversation_id):
+        cid = scope_id(conversation_id)
+        with self.connect() as conn:
+            row = conn.execute("SELECT revision FROM wat_conversation WHERE id=%s", (cid,)).fetchone()
+            return row[0] if row else 0
+
     def delta(self, conversation_id, base, target=None):
         cid, base = scope_id(conversation_id), revision(base)
         with self.connect() as conn:
