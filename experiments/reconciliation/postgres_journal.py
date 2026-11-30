@@ -14,6 +14,8 @@ from ledger_spike import Ledger
 from windowed_reconciliation import Observation, PARSER_PROJECTION
 
 MAX_COMMANDS = 2000
+MAX_JOURNAL_BYTES = 64 * 1024 * 1024
+MAX_HISTORY_EVENTS = 100000
 MAX_BODY = 16 * 1024 * 1024
 MAX_DELTA_EVENTS = 20000
 
@@ -165,18 +167,23 @@ class PostgresJournal:
         with self.connect() as conn:
             # No cross-conversation mutation; row lock serializes imports, resolutions, acks.
             conn.execute("INSERT INTO wat_conversation(id) VALUES (%s) ON CONFLICT DO NOTHING", (cid,))
-            rev, count, seq = conn.execute(
-                "SELECT revision, command_count, event_count FROM wat_conversation "
+            rev, count, seq, journal_bytes = conn.execute(
+                "SELECT revision, command_count, event_count, journal_bytes FROM wat_conversation "
                 "WHERE id=%s FOR UPDATE", (cid,)).fetchone()
+            if journal_bytes > MAX_JOURNAL_BYTES or seq > MAX_HISTORY_EVENTS:
+                raise RuntimeError("journal exceeds qualified resource bound")
             ledger = self._replay(conn, cid, rev, count, seq)
             old = conn.execute("SELECT receipt FROM wat_command WHERE conversation_id=%s AND digest=%s",
                                (cid, d)).fetchone()
             if old is not None:
                 return old[0]
-            if count >= MAX_COMMANDS:
+            size = len(canonical(op).encode("utf-8"))
+            if count >= MAX_COMMANDS or journal_bytes + size > MAX_JOURNAL_BYTES:
                 raise ValueError("journal capacity reached; migration required")
             result = execute(ledger, op)
             new_events = ledger.delta(rev).events
+            if seq + len(new_events) > MAX_HISTORY_EVENTS:
+                raise ValueError("event capacity reached; migration required")
             if new_events and new_events[0].sequence != seq + 1:
                 raise RuntimeError("noncontiguous event sequence")
             for e in new_events:
@@ -185,8 +192,8 @@ class PostgresJournal:
             conn.execute("INSERT INTO wat_command(conversation_id,ordinal,digest,operation,receipt_sha256,receipt) "
                 "VALUES (%s,%s,%s,%s::jsonb,%s,%s::jsonb)",
                 (cid, count + 1, d, canonical(op), digest(result), canonical(result)))
-            conn.execute("UPDATE wat_conversation SET revision=%s, command_count=%s, event_count=%s WHERE id=%s",
-                (ledger.revision, count + 1, seq + len(new_events), cid))
+            conn.execute("UPDATE wat_conversation SET revision=%s, command_count=%s, event_count=%s, journal_bytes=%s WHERE id=%s",
+                (ledger.revision, count + 1, seq + len(new_events), journal_bytes + size, cid))
             return result
 
     def head(self, conversation_id):
