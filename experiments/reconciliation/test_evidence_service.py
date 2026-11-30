@@ -211,6 +211,50 @@ class PostgresTests(unittest.TestCase):
         self.store.apply(CID, proposal(B, 1, "import-2"))
         self.assertEqual(self.store.head(CID), 2)
 
+    @unittest.skipUnless(HAS_API, "FastAPI/httpx required for live HTTP integration")
+    def test_native_client_http_roundtrip(self):
+        import socket
+        import threading
+        import time
+        import uvicorn
+        from local_sync import Client
+        grants = grants_from_json(json.dumps([{
+            "conversation_id": CID, "token_sha256": sha256(b"fixture-only").hexdigest(),
+            "permissions": ["read", "import"]
+        }]))
+        app = create_app(self.store, grants)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="critical", access_log=False, lifespan="off"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(server.started)
+            client = Client(f"http://127.0.0.1:{port}", "fixture-only")
+            with tempfile.TemporaryDirectory() as td:
+                chat = Path(td) / "_chat.txt"
+                chat.write_text(A, encoding="utf-8")
+                pending = prepare(CID, client.head(CID), chat, None)
+                first = client.submit(pending)
+                self.assertEqual(client.submit(pending), first)
+                chat.write_text(B, encoding="utf-8")
+                second = client.submit(prepare(CID, client.head(CID), chat, None))
+                self.assertEqual(second["target"], 2)
+                delta = client.delta(CID, 1, 2)
+                self.assertEqual(len(validate_delta(delta)["events"]), 1)
+                self.assertIn("Novo", render_markdown(delta))
+                self.assertNotIn("Primeiro", render_markdown(delta))
+        finally:
+            server.should_exit = True
+            thread.join(10)
+            sock.close()
+        self.assertFalse(thread.is_alive())
+
     def test_competing_writers(self):
         from concurrent.futures import ThreadPoolExecutor
         self.store.apply(CID, proposal(A))
