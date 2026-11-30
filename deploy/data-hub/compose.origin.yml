@@ -1,0 +1,14 @@
+# Declarative origin tunnel network attachment for operator deployments.
+# Usage: docker compose -f compose.yml -f compose.origin.yml up -d
+# Preserves container-replacement alias stability without publishing host ports.
+services:
+  api:
+    networks:
+      data_hub_internal: {}
+      mas_origin:
+        aliases:
+          - ${MAS_DATA_HUB_API_ALIAS:-mas-data-hub-api}
+networks:
+  mas_origin:
+    external: true
+    name: ${MAS_DATA_HUB_ORIGIN_NETWORK:?operator external tunnel network required}

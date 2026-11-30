@@ -46,5 +46,15 @@ ocr = [
   "Pillow>=10.0,<13.0",
 ]
 
+# Optional Micelio Data Hub Conversation Sync API server runtime (pinned).
+service = [
+  "fastapi==0.165.0",
+  "uvicorn==0.55.0",
+  "psycopg==3.3.9",
+  "psycopg-binary==3.3.9",
+  "psycopg-pool==3.3.3",
+]
+
 [project.scripts]
 whatsapp-transcribe = "whatsapp_transcriber.cli:main"
+wat-sync = "whatsapp_transcriber.data_hub.cli:main"

@@ -1,0 +1,48 @@
+# Micélio Data Hub — Conversation Sync Compose deployment.
+# Dedicated logical DB, no host DB/API ports, no runtime admin role.
+services:
+  db:
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+    environment:
+      POSTGRES_USER: conversation_owner
+      POSTGRES_DB: conversation_sync
+      POSTGRES_PASSWORD: ${MAS_DATA_HUB_POSTGRES_PASSWORD:?owner-provided secret required}
+    volumes:
+      - data_hub_db:/var/lib/postgresql/data
+      - ./bootstrap-db.sh:/docker-entrypoint-initdb.d/10-data-hub-init.sh:ro
+      - ./postgres_schema.sql:/data-hub-init/postgres_schema.sql:ro
+    networks: [data_hub_internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U conversation_owner -d conversation_sync"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/data-hub/Dockerfile
+    environment:
+      MAS_DATA_HUB_DATABASE_DSN: ${MAS_DATA_HUB_DATABASE_DSN:?restricted conversation_app DSN required}
+      MAS_DATA_HUB_DB_SCHEMA: conversation_sync
+      MAS_DATA_HUB_GRANTS_JSON: ${MAS_DATA_HUB_GRANTS_JSON:?explicit scoped token hashes required}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [data_hub_internal]
+    expose: ["8080"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ready', timeout=4).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    restart: unless-stopped
+networks:
+  data_hub_internal:
+    internal: true
+volumes:
+  data_hub_db:

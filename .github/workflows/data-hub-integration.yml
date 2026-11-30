@@ -1,0 +1,110 @@
+name: Micelio Data Hub integration (synthetic)
+on:
+  push:
+    branches: [feature/mas-data-hub]
+    paths:
+      - 'src/whatsapp_transcriber/data_hub/**'
+      - 'deploy/data-hub/**'
+      - 'tests/data_hub/**'
+      - 'pyproject.toml'
+      - '.github/workflows/data-hub-integration.yml'
+  pull_request:
+    branches: [feature/mas-data-hub]
+    paths:
+      - 'src/whatsapp_transcriber/data_hub/**'
+      - 'deploy/data-hub/**'
+      - 'tests/data_hub/**'
+      - 'pyproject.toml'
+      - '.github/workflows/data-hub-integration.yml'
+permissions:
+  contents: read
+concurrency:
+  group: mas-data-hub-integration
+  cancel-in-progress: true
+jobs:
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+        env:
+          POSTGRES_USER: data_hub_test
+          POSTGRES_PASSWORD: data-hub-test-only
+          POSTGRES_DB: data_hub_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U data_hub_test -d data_hub_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      MAS_DATA_HUB_TEST_DSN: postgresql://data_hub_test:data-hub-test-only@127.0.0.1:5432/data_hub_test
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify pinned manifest architectures
+        run: |
+          set -euo pipefail
+          uname -m
+          for image in 'python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016' 'postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a'; do
+            docker buildx imagetools inspect --raw "$image" | jq -e '([.manifests[].platform | select(.os=="linux") | .architecture] | (index("amd64")!=null and index("arm64")!=null))'
+          done
+      - name: Install isolated package and Data Hub service test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wat-test"
+          "$RUNNER_TEMP/wat-test/bin/python" -m pip install --no-deps -e .
+          "$RUNNER_TEMP/wat-test/bin/python" -m pip install -r deploy/data-hub/requirements-service.txt 'httpx==0.29.0' 'pypdf==6.21.4'
+          "$RUNNER_TEMP/wat-test/bin/wat-sync" --help > /dev/null
+      - name: Run synthetic Data Hub suite including real PostgreSQL and HTTP
+        run: |
+          "$RUNNER_TEMP/wat-test/bin/python" - <<'PY'
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover("tests/data_hub")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)
+          PY
+
+      - name: Build and verify private Compose deployment (disposable synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export COMPOSE_PROJECT_NAME=mas_data_hub_ci
+          export MAS_DATA_HUB_POSTGRES_PASSWORD=fixture-owner-only
+          export MAS_DATA_HUB_DATABASE_DSN=postgresql://conversation_app:fixture-app-only@db:5432/conversation_sync
+          export MAS_DATA_HUB_ORIGIN_NETWORK=mas_origin_ci_check
+          export MAS_DATA_HUB_GRANTS_JSON="$(python3 - <<'PY'
+          import hashlib,json
+          c="12345678-1234-5678-1234-567812345678"
+          print(json.dumps([{"conversation_id":c,"token_sha256":hashlib.sha256(b"fixture-api").hexdigest(),"permissions":["read","import"]},{"conversation_id":c,"token_sha256":hashlib.sha256(b"fixture-reader").hexdigest(),"permissions":["read"]}]))
+          PY
+          )"
+          compose=(docker compose -f deploy/data-hub/compose.yml)
+          trap '"${compose[@]}" down -v' EXIT
+          "${compose[@]}" config --quiet
+          docker compose -f deploy/data-hub/compose.yml -f deploy/data-hub/compose.origin.yml config --quiet
+          "${compose[@]}" up -d --wait --wait-timeout 90 db
+          "${compose[@]}" exec -T db psql -U conversation_owner -d conversation_sync -v ON_ERROR_STOP=1 -c "ALTER ROLE conversation_app LOGIN PASSWORD 'fixture-app-only'"
+          "${compose[@]}" up -d --build --wait --wait-timeout 120 api
+          smoke_output="$("${compose[@]}" exec -T api python - < deploy/data-hub/ci_compose_smoke.py)"
+          printf '%s\n' "$smoke_output"
+          expected="$(printf '%s\n' "$smoke_output" | sed -n 's/^DELTA_SHA256=//p')"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+          test -z "$(docker inspect "$("${compose[@]}" ps -q db)" --format '{{range $p, $c := .NetworkSettings.Ports}}{{if $c}}{{$p}}{{end}}{{end}}')"
+          test -z "$(docker inspect "$("${compose[@]}" ps -q api)" --format '{{range $p, $c := .NetworkSettings.Ports}}{{if $c}}{{$p}}{{end}}{{end}}')"
+          # Restore into a distinct disposable DB; no schema or data changes to the source.
+          "${compose[@]}" exec -T db pg_dump -U conversation_owner -d conversation_sync -Fc > "$RUNNER_TEMP/data-hub-synthetic.dump"
+          "${compose[@]}" exec -T db createdb -U conversation_owner data_hub_restore
+          "${compose[@]}" exec -T db pg_restore -U conversation_owner -d data_hub_restore --exit-on-error < "$RUNNER_TEMP/data-hub-synthetic.dump"
+          "${compose[@]}" exec -T db psql -U conversation_owner -d data_hub_restore -v ON_ERROR_STOP=1 -c 'REVOKE CONNECT, TEMPORARY ON DATABASE data_hub_restore FROM PUBLIC; GRANT CONNECT ON DATABASE data_hub_restore TO conversation_app;'
+          export MAS_DATA_HUB_DATABASE_DSN=postgresql://conversation_app:fixture-app-only@db:5432/data_hub_restore
+          "${compose[@]}" up -d --force-recreate --wait --wait-timeout 90 api
+          "${compose[@]}" exec -T api python - --restore "$expected" < deploy/data-hub/ci_compose_smoke.py
+          rm -f "$RUNNER_TEMP/data-hub-synthetic.dump"
