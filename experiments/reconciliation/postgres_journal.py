@@ -222,6 +222,35 @@ class PostgresJournal:
                 (ledger.revision, count + 1, seq + len(new_events), journal_bytes + size, cid))
             return result
 
+    def ready(self):
+        with self.connect() as conn:
+            for name in ("wat_conversation", "wat_command", "wat_event", "wat_extraction"):
+                # Names are fixed code constants, not request input.
+                conn.execute("SELECT 1 FROM " + name + " LIMIT 1").fetchone()
+        return True
+
+    def history(self, conversation_id, message_id):
+        cid, mid = scope_id(conversation_id), scope_id(message_id)
+        with self.connect() as conn:
+            rows = conn.execute("SELECT sequence, revision, kind, payload FROM wat_event "
+                "WHERE conversation_id=%s AND payload->>'message_id'=%s ORDER BY sequence LIMIT %s",
+                (cid, mid, MAX_DELTA_EVENTS+1)).fetchall()
+            if len(rows) > MAX_DELTA_EVENTS:
+                raise ValueError("message history exceeds response bound")
+            if not rows or not any(kind == "new" for _,_,kind,_ in rows):
+                return None
+            refs = sorted({p["attempt_id"] for _,_,kind,p in rows if kind == "enrichment"})
+            records = []
+            if refs:
+                records = [r[0] for r in conn.execute("SELECT record FROM wat_extraction "
+                    "WHERE conversation_id=%s AND attempt_id=ANY(%s::uuid[]) ORDER BY attempt_id", (cid,refs)).fetchall()]
+                if [r["attempt_id"] for r in records] != refs:
+                    raise RuntimeError("missing extraction evidence")
+            body = {"schema":"message-history-r1", "conversation_id":cid,"message_id":mid,
+                "events":[{"sequence":seq,"revision":rev,"kind":kind,"payload":p} for seq,rev,kind,p in rows],
+                "extractions":records}
+            return {"body":body,"sha256":digest(body)}
+
     def head(self, conversation_id):
         cid = scope_id(conversation_id)
         with self.connect() as conn:

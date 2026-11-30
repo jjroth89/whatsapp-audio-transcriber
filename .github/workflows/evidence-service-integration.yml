@@ -13,7 +13,7 @@ concurrency:
 jobs:
   integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 9
     services:
       postgres:
         image: postgres:16
@@ -38,7 +38,7 @@ jobs:
       - name: Install isolated service test dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/wat-test"
-          "$RUNNER_TEMP/wat-test/bin/python" -m pip install -r experiments/reconciliation/requirements-service.txt 'httpx>=0.27,<1' 'pypdf>=5,<7'
+          "$RUNNER_TEMP/wat-test/bin/python" -m pip install -r experiments/reconciliation/requirements-service.txt 'httpx==0.29.0' 'pypdf==6.21.4'
       - name: Run synthetic suite including real PostgreSQL and HTTP
         run: |
           "$RUNNER_TEMP/wat-test/bin/python" - <<'PY'
@@ -47,3 +47,26 @@ jobs:
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)
           PY
+
+      - name: Build and verify private Compose pilot (disposable synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export COMPOSE_PROJECT_NAME=wat_pilot_ci
+          export WAT_POSTGRES_PASSWORD=fixture-owner-only
+          export WAT_DATABASE_DSN=postgresql://wat_app:fixture-app-only@db:5432/wat_evidence
+          export WAT_GRANTS_JSON="$(python3 - <<'PY'
+          import hashlib,json
+          c="12345678-1234-5678-1234-567812345678"
+          print(json.dumps([{"conversation_id":c,"token_sha256":hashlib.sha256(b"fixture-api").hexdigest(),"permissions":["read","import"]},{"conversation_id":c,"token_sha256":hashlib.sha256(b"fixture-reader").hexdigest(),"permissions":["read"]}]))
+          PY
+          )"
+          compose=(docker compose -f experiments/reconciliation/compose.pilot.yml)
+          trap '"${compose[@]}" down -v' EXIT
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --wait --wait-timeout 90 db
+          "${compose[@]}" exec -T db psql -U wat_owner -d wat_evidence -v ON_ERROR_STOP=1 -c "ALTER ROLE wat_app LOGIN PASSWORD 'fixture-app-only'"
+          "${compose[@]}" up -d --build --wait --wait-timeout 120 api
+          "${compose[@]}" exec -T api python - < experiments/reconciliation/ci_compose_smoke.py
+          test -z "$(docker inspect "$("${compose[@]}" ps -q db)" --format '{{range $p, $c := .NetworkSettings.Ports}}{{if $c}}{{$p}}{{end}}{{end}}')"
+          test -z "$(docker inspect "$("${compose[@]}" ps -q api)" --format '{{range $p, $c := .NetworkSettings.Ports}}{{if $c}}{{$p}}{{end}}{{end}}')"

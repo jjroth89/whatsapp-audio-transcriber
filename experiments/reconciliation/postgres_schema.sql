@@ -38,3 +38,5 @@ CREATE TABLE wat_extraction (
 );
 CREATE UNIQUE INDEX wat_extraction_success ON wat_extraction(conversation_id,key_sha256)
     WHERE status='success';
+
+CREATE INDEX wat_event_message ON wat_event(conversation_id,(payload->>'message_id'),sequence);

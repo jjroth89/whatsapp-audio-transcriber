@@ -205,6 +205,13 @@ class DurableExtractionTests(PostgresFixture):
                 self.assertEqual(len(d["extractions"]),1)
                 self.assertIn("C.opus",render_markdown(reader.delta(CID,first_head)))
                 self.assertNotIn("Medicao.pdf",render_markdown(reader.delta(CID,first_head)))
+                message_id=d["events"][0]["payload"]["message_id"]
+                history=reader.request(CID,"messages/"+message_id)
+                self.assertEqual(history["sha256"],digest(history["body"]))
+                self.assertEqual([e["kind"] for e in history["body"]["events"]],["new","enrichment"])
+                self.assertEqual(len(history["body"]["extractions"]),1)
+                with self.assertRaises(RuntimeError):
+                    reader.request(OTHER,"messages/"+message_id)
             with reopened.connect() as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM wat_extraction").fetchone()[0],2)
                 self.assertEqual(conn.execute("SELECT count(*) FROM wat_event WHERE kind='enrichment'").fetchone()[0],4)

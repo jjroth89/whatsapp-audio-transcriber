@@ -115,6 +115,20 @@ def create_app(journal, grants):
         # Liveness only, not evidence-path readiness.
         return {"status": "alive"}
 
+    @app.get("/ready")
+    async def ready():
+        if await call(journal.ready) is not True:
+            raise HTTPException(503,"evidence service unavailable")
+        return {"status":"ready"}
+
+    @app.get("/v1/conversations/{cid}/messages/{mid}")
+    async def history(cid: str, mid: str, request: Request):
+        cid, _ = authorize(request, cid, "read")
+        result = await call(journal.history, cid, mid)
+        if result is None:
+            raise HTTPException(404, "message not found")
+        return JSONResponse(result, headers={"Cache-Control":"no-store"})
+
     @app.post("/v1/conversations/{cid}/operations/{kind}")
     async def operation(cid: str, kind: str, request: Request):
         if kind not in ("import", "resolve", "ack", "enrich"):
