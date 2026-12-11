@@ -2,12 +2,22 @@
 # Usage: docker compose -f compose.yml -f compose.origin.yml up -d
 # Preserves container-replacement alias stability without publishing host ports.
 services:
-  api:
+  db:
+    container_name: mas-data-hub-postgres
     networks:
-      data_hub_internal: {}
+      data_hub_internal:
+        aliases:
+          - hfuvbmax8vm8u4dytc7cawhm-db-1
+  api:
+    container_name: mas-data-hub-api
+    networks:
+      data_hub_internal:
+        aliases:
+          - hfuvbmax8vm8u4dytc7cawhm-api-1
       mas_origin:
         aliases:
           - ${MAS_DATA_HUB_API_ALIAS:-mas-data-hub-api}
+          - hfuvbmax8vm8u4dytc7cawhm-api-1
 networks:
   mas_origin:
     external: true
