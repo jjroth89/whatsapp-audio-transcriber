@@ -11,7 +11,10 @@ services:
       - wat_db:/var/lib/postgresql/data
       - ./bootstrap-db.sh:/docker-entrypoint-initdb.d/10-wat-init.sh:ro
       - ./postgres_schema.sql:/wat-init/postgres_schema.sql:ro
-    networks: [evidence_internal]
+    networks:
+      evidence_internal:
+        aliases:
+          - db-1maolrkzx2qef5xhfehyarbx-20261130T062612
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U wat_owner -d wat_evidence"]
       interval: 5s
@@ -29,7 +32,13 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    networks: [evidence_internal]
+    networks:
+      evidence_internal:
+        aliases:
+          - api-1maolrkzx2qef5xhfehyarbx-20261130T062612
+      wat_origin:
+        aliases:
+          - wat5-pilot-origin
     expose: ["8080"]
     read_only: true
     tmpfs: ["/tmp"]
@@ -44,5 +53,8 @@ services:
 networks:
   evidence_internal:
     internal: true
+  wat_origin:
+    external: true
+    name: coolify
 volumes:
   wat_db:
