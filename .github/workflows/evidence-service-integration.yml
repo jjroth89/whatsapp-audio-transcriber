@@ -73,7 +73,8 @@ jobs:
           PY
           )"
           compose=(docker compose -f experiments/reconciliation/compose.pilot.yml)
-          trap '"${compose[@]}" down -v' EXIT
+          docker network inspect coolify >/dev/null 2>&1 || docker network create coolify
+          trap '"${compose[@]}" down -v; docker network rm coolify >/dev/null 2>&1 || true' EXIT
           "${compose[@]}" config --quiet
           "${compose[@]}" up -d --wait --wait-timeout 90 db
           "${compose[@]}" exec -T db psql -U wat_owner -d wat_evidence -v ON_ERROR_STOP=1 -c "ALTER ROLE wat_app LOGIN PASSWORD 'fixture-app-only'"
