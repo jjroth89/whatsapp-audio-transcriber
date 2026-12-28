@@ -1,5 +1,7 @@
 # Micélio Data Hub — Conversation Sync Deployment & Quickstart
 
+> **Infrastructure note:** This deployment layout (`MAS_DATA_HUB_*` naming, Coolify external network hooks, Cloudflare Access service-token edge auth, and links to the private `micelio-ai-stack` repository) reflects the maintainer's personal reference infrastructure. Generalizing this stack for turnkey, standalone public self-hosting is planned for a future release — see [WAT #7](https://github.com/jjroth89/whatsapp-audio-transcriber/issues/7).
+
 Canonical architecture, onboarding, API, and Hermes integration docs live in
 [`jjroth89/micelio-ai-stack/docs/data-hub`](https://github.com/jjroth89/micelio-ai-stack/tree/084759375c1b415ff23e6ca94f5804fd1be78b7f/docs/data-hub).
 

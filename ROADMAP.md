@@ -4,6 +4,8 @@ WAT is the local WhatsApp producer (`wat-sync`); Micélio Data Hub is the reusab
 
 Canonical [Data Hub architecture, API, onboarding, recovery and Hermes integration](https://github.com/jjroth89/micelio-ai-stack/tree/084759375c1b415ff23e6ca94f5804fd1be78b7f/docs/data-hub); quickstart [deploy/data-hub/README.md](deploy/data-hub/README.md). Sprint [MAS #7](https://github.com/jjroth89/micelio-ai-stack/issues/7); producer [WAT #5](https://github.com/jjroth89/whatsapp-audio-transcriber/issues/5). Do not use standalone packaging to upload originals to Hermes or the Data Hub.
 
+> **Public self-hosting roadmap:** Adjacent Data Hub connections, private `micelio-ai-stack` doc references, and Coolify/Cloudflare Access assumptions are currently specific to the maintainer's reference infrastructure. Decoupling the Data Hub for turnkey public self-hosting is tracked for a future release in [WAT #7](https://github.com/jjroth89/whatsapp-audio-transcriber/issues/7).
+
 # Roadmap & Backlog — `whatsapp-audio-transcriber`
 
 This document tracks planned bug fixes, determinism improvements, and feature enhancements for upcoming releases.

@@ -261,7 +261,7 @@ class WatSyncCliTests(unittest.TestCase):
             (src / "_chat.txt").write_text(chat_ocr, encoding="utf-8")
             (src / "Doc.pdf").write_bytes(b"%PDF-1.4 synthetic-doc")
             prompt_file = root / "vocab_prompt.txt"
-            prompt_file.write_text("Métrica Edificações\n", encoding="utf-8")
+            prompt_file.write_text("Example Construction\n", encoding="utf-8")
             wrong_prompt = root / "wrong_prompt.txt"
             wrong_prompt.write_text("Outro\n", encoding="utf-8")
             work = root / "work_ocr"
@@ -298,7 +298,7 @@ class WatSyncCliTests(unittest.TestCase):
                                     ]
                                 )
             self.assertEqual(len(compute_log), 1)
-            self.assertEqual(compute_log[0][1:], ("en", "Métrica Edificações\n"))
+            self.assertEqual(compute_log[0][1:], ("en", "Example Construction\n"))
 
             # Mismatched explicit overrides on --resume must fail before touching server.
             for extra_args in (
