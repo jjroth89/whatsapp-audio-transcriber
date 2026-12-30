@@ -199,6 +199,28 @@ class ParallelProcessPendingTests(unittest.TestCase):
             self.assertEqual(counts2["computed"], 0)
             self.assertEqual(oracle.head(CID), head_after_first)
 
+    def test_in_batch_duplicate_attachments_computed_once_and_reused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dup_bytes = b"identical-forwarded-audio"
+            chat = root / "_chat.txt"
+            chat.write_text(
+                "15/12/2026, 10:00 - Alice: A1.opus (file attached)\n"
+                "15/12/2026, 10:01 - Bob: A2.opus (file attached)\n",
+                encoding="utf-8",
+            )
+            media = root / "media"
+            media.mkdir()
+            (media / "A1.opus").write_bytes(dup_bytes)
+            (media / "A2.opus").write_bytes(dup_bytes)
+            pending = prepare(CID, 0, chat, media)
+            stage = root / "stage"
+            oracle = Oracle()
+            client = _MemoryClient(oracle)
+            procs = _ParallelFakeProcessors(delay_s=0.01, stt_workers=2)
+            counts = process_pending(client, pending, media, stage, procs)
+            self.assertEqual((counts["computed"], counts["cache_hits"], counts["success"]), (1, 1, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

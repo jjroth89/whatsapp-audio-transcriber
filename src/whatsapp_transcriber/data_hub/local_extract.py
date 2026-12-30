@@ -314,23 +314,32 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
             need_cache.append(entry)
         items.append(entry)
 
-    # Phase 2: Bounded concurrent cache lookups for non-resumed items.
+    # Phase 2: Bounded concurrent cache lookups for non-resumed items (deduplicated by key_sha256).
     to_compute_stt = []
     to_compute_ocr = []
+    leader_by_key_sha = {}
     if need_cache:
-        cache_workers = min(4, len(need_cache))
+        unique_keys = {}
+        for entry in need_cache:
+            ksha = digest(entry["key"])
+            entry["key_sha256"] = ksha
+            if ksha not in unique_keys:
+                unique_keys[ksha] = entry["key"]
+
+        cache_workers = min(4, len(unique_keys))
         cache_results = {}
         if cache_workers == 1:
-            e = need_cache[0]
-            cache_results[e["stem"]] = client.cache(cid, e["key"])
+            ksha, kobj = next(iter(unique_keys.items()))
+            cache_results[ksha] = client.cache(cid, kobj)
         else:
             with ThreadPoolExecutor(max_workers=cache_workers) as pool:
-                future_map = {pool.submit(client.cache, cid, e["key"]): e["stem"] for e in need_cache}
+                future_map = {pool.submit(client.cache, cid, kobj): ksha for ksha, kobj in unique_keys.items()}
                 for fut in as_completed(future_map):
                     cache_results[future_map[fut]] = fut.result()
 
         for entry in need_cache:
-            cached = cache_results[entry["stem"]]
+            ksha = entry["key_sha256"]
+            cached = cache_results[ksha]
             if cached:
                 op = {**entry["expected"], "result": None, "attempt_id": cached["attempt_id"]}
                 op["request_key"] = digest({"stage": entry["stem"], "result": op["result"], "attempt_id": op["attempt_id"]})
@@ -343,10 +352,15 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
                     counts["skipped"] += 1
                     continue
                 entry["path"] = path
-                if entry["key"]["kind"] == "stt":
-                    to_compute_stt.append(entry)
+                if ksha in leader_by_key_sha:
+                    # Deduplicate identical uncached content within the same batch.
+                    entry["duplicate_of"] = leader_by_key_sha[ksha]
                 else:
-                    to_compute_ocr.append(entry)
+                    leader_by_key_sha[ksha] = entry
+                    if entry["key"]["kind"] == "stt":
+                        to_compute_stt.append(entry)
+                    else:
+                        to_compute_ocr.append(entry)
 
     # Phase 3: Preflight (fail fast on missing DLLs / CUDA errors before launching workers).
     kinds_needed = set()
@@ -422,7 +436,21 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
             raise fatal_error
 
     # Phase 5: Persist pending ops and commit enrichments sequentially in deterministic ordinal order.
+    committed_success_attempts = {}
     for entry in items:
+        if "duplicate_of" in entry and entry["op"] is None:
+            leader = entry["duplicate_of"]
+            ksha = entry["key_sha256"]
+            if ksha in committed_success_attempts:
+                op = {**entry["expected"], "result": None, "attempt_id": committed_success_attempts[ksha]}
+                op["request_key"] = digest({"stage": entry["stem"], "result": op["result"], "attempt_id": op["attempt_id"]})
+                entry["op"] = op
+                entry["status_source"] = "cache_hit"
+            elif leader.get("op") is not None:
+                op = {**entry["expected"], "result": leader["op"]["result"], "attempt_id": None}
+                op["request_key"] = digest({"stage": entry["stem"], "result": op["result"], "attempt_id": op["attempt_id"]})
+                entry["op"] = op
+                entry["status_source"] = "computed"
         if entry["op"] is None:
             continue
         source = entry["status_source"]
@@ -439,6 +467,8 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
             entry["op"] = op
         committed = client.enrich(cid, {**op, "base": client.head(cid)})
         write_once(entry["receipt_path"], canonical(committed))
+        if committed["status"] == "success":
+            committed_success_attempts[digest(entry["key"])] = committed["attempt_id"]
         counts[committed["status"]] += 1
         counts["linked_receipts"] += int(committed["linked"])
 
