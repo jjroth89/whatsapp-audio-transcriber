@@ -62,7 +62,8 @@ DEFAULT_JOB_OPTIONS = {
     "stt_model_fingerprint": None,
     "device": "cuda",
     "compute_type": "float16",
-    "batch_size": 8,
+    "batch_size": None,
+    "stt_workers": None,
     "beam_size": 5,
     "language": "pt",
     "prompt_sha256": sha256(b"").hexdigest(),
@@ -196,7 +197,7 @@ def _write_atomic(path: Path, text: str) -> None:
 def _add_extract_flags(parser: argparse.ArgumentParser, *, for_update: bool = False) -> None:
     d_device = None if for_update else "cuda"
     d_ctype = None if for_update else "float16"
-    d_batch = None if for_update else 8
+    d_batch = None
     d_beam = None if for_update else 5
     d_lang = None if for_update else "pt"
     d_ocr = None if for_update else False
@@ -206,6 +207,7 @@ def _add_extract_flags(parser: argparse.ArgumentParser, *, for_update: bool = Fa
     parser.add_argument("--device", choices=("cuda", "cpu", "auto"), default=d_device)
     parser.add_argument("--compute-type", default=d_ctype)
     parser.add_argument("--batch-size", type=int, default=d_batch)
+    parser.add_argument("--stt-workers", type=int, default=None)
     parser.add_argument("--beam-size", type=int, default=d_beam)
     parser.add_argument("--language", default=d_lang)
     parser.add_argument("--prompt-file", type=Path, default=None)
@@ -247,11 +249,8 @@ def _resolve_job_options(args: argparse.Namespace) -> tuple[dict, str]:
         "stt_model_fingerprint": stt_fp,
         "device": getattr(args, "device", None) or DEFAULT_JOB_OPTIONS["device"],
         "compute_type": getattr(args, "compute_type", None) or DEFAULT_JOB_OPTIONS["compute_type"],
-        "batch_size": (
-            args.batch_size
-            if getattr(args, "batch_size", None) is not None
-            else DEFAULT_JOB_OPTIONS["batch_size"]
-        ),
+        "batch_size": getattr(args, "batch_size", None),
+        "stt_workers": getattr(args, "stt_workers", None),
         "beam_size": (
             args.beam_size
             if getattr(args, "beam_size", None) is not None
@@ -281,7 +280,7 @@ def _reconstruct_and_validate_job(args: argparse.Namespace, state: dict, prompt_
     if type(saved) is not dict or set(saved) != set(DEFAULT_JOB_OPTIONS):
         raise ValueError("invalid saved job configuration")
 
-    for field in ("device", "compute_type", "batch_size", "beam_size", "language", "retry_tag", "delta_base", "page_size", "date_order"):
+    for field in ("device", "compute_type", "batch_size", "stt_workers", "beam_size", "language", "retry_tag", "delta_base", "page_size", "date_order"):
         explicit = getattr(args, field, None)
         if explicit is not None and explicit != saved[field]:
             raise ValueError("explicit resume option conflicts with saved job configuration")
@@ -802,6 +801,7 @@ def run_update(
                 beam_size=job["beam_size"],
                 language=job["language"],
                 prompt=prompt,
+                stt_workers=job["stt_workers"],
             )
             extraction_counts = process_pending(
                 client,
@@ -1113,6 +1113,7 @@ def main(argv: list[str] | None = None) -> None:
                 beam_size=args.beam_size,
                 language=args.language,
                 prompt=prompt,
+                stt_workers=args.stt_workers,
             )
             print(
                 canonical(

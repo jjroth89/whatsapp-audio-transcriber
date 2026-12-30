@@ -56,6 +56,29 @@ class ArchiveSecurityTests(unittest.TestCase):
             self.assertTrue((src_dir / "_chat.txt").is_file())
             self.assertTrue((src_dir / "PTT-1.opus").is_file())
 
+    def test_extensionless_zip_accepted_and_non_zip_file_rejected(self):
+        chat = "01/01/2026, 10:00 - Ana: PTT-1.opus (arquivo anexado)\n"
+        audio = b"synthetic-audio-bytes"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            extless_zip = _make_zip(
+                root / "WhatsApp Chat with Example (2)",
+                [
+                    ("_chat.txt", chat.encode("utf-8"), None),
+                    ("PTT-1.opus", audio, None),
+                ],
+            )
+            staged = stage_local_source(extless_zip, root / "out_extless")
+            self.assertEqual(staged.chat_path.name, "_chat.txt")
+            self.assertEqual(staged.chat_path.read_text(encoding="utf-8"), chat)
+            self.assertEqual((staged.media_dir / "PTT-1.opus").read_bytes(), audio)
+            self.assertEqual(staged.file_count, 2)
+
+            not_a_zip = root / "plain_file_no_ext"
+            not_a_zip.write_bytes(b"not a zip archive")
+            with self.assertRaisesRegex(ValueError, "source must be a local"):
+                stage_local_source(not_a_zip, root / "out_bad")
+
     def test_reject_unsafe_zip_paths_symlinks_reserved_devices_and_nul_truncation(self):
         bad_paths = [
             "../evil.txt",

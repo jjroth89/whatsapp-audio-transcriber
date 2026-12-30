@@ -80,10 +80,17 @@ def _validate_order(rows):
 
 
 def _normalize_bounded_system_inversions(rows, max_inversion_seconds=MAX_SYSTEM_EVENT_INVERSION_SECONDS):
-    """Accommodate bounded timestamp inversions on recognized WhatsApp system events.
+    """Accommodate bounded bidirectional timestamp inversions on recognized WhatsApp system events.
+
+    Handles both:
+      - backward clamp: left is a recognized system event stamped up to
+        `max_inversion_seconds` later than right -> clamp left down to right.
+      - forward clamp: right is a recognized system event stamped up to
+        `max_inversion_seconds` earlier than left -> clamp right up to left.
 
     Preserves original ordinals, source_line numbers, raw_timestamp values, and
-    already-associated attachment SHA-256 hashes. Genuine user-message inversions,
+    already-associated attachment SHA-256 hashes. Genuine user-message inversions
+    (including masked ones like user(10:15) -> sys(10:10) -> user(10:05)),
     unrecognized system text, and out-of-window anomalies remain untouched so
     _validate_order rejects them cleanly.
     """
@@ -91,6 +98,9 @@ def _normalize_bounded_system_inversions(rows, max_inversion_seconds=MAX_SYSTEM_
         raise ValueError("invalid max system event inversion window")
     normalized = list(rows)
     applied = []
+    clamped_indices = set()
+
+    # Pass 1 (backward): clamp a late recognized system event down to its follower.
     for idx in range(len(normalized) - 2, -1, -1):
         left = normalized[idx]
         right = normalized[idx + 1]
@@ -105,6 +115,7 @@ def _normalize_bounded_system_inversions(rows, max_inversion_seconds=MAX_SYSTEM_
             continue
         clamped = (right.minute + ":00") if left.precision == "minute" else right.timestamp
         normalized[idx] = replace(left, timestamp=clamped)
+        clamped_indices.add(idx)
         applied.append({
             "ordinal": left.ordinal,
             "source_line": left.source_line,
@@ -112,9 +123,40 @@ def _normalize_bounded_system_inversions(rows, max_inversion_seconds=MAX_SYSTEM_
             "original_timestamp": left.timestamp,
             "normalized_timestamp": clamped,
             "delta_seconds": delta_seconds,
+            "direction": "backward",
             "reason": "bounded_system_event_inversion",
         })
-    applied.reverse()
+
+    # Pass 2 (forward): clamp an early recognized system event up to its predecessor.
+    for idx in range(len(normalized) - 1):
+        left = normalized[idx]
+        right = normalized[idx + 1]
+        if not _is_inverted(left, right):
+            continue
+        if (idx + 1) in clamped_indices:
+            continue
+        if not (right.is_system and is_recognized_system_event(right.content)):
+            continue
+        left_dt = datetime.strptime(left.timestamp, "%Y-%m-%d %H:%M:%S")
+        right_dt = datetime.strptime(right.timestamp, "%Y-%m-%d %H:%M:%S")
+        delta_seconds = int((left_dt - right_dt).total_seconds())
+        if not (0 < delta_seconds <= max_inversion_seconds):
+            continue
+        clamped = (left.minute + ":00") if right.precision == "minute" else left.timestamp
+        normalized[idx + 1] = replace(right, timestamp=clamped)
+        clamped_indices.add(idx + 1)
+        applied.append({
+            "ordinal": right.ordinal,
+            "source_line": right.source_line,
+            "raw_timestamp": right.raw_timestamp,
+            "original_timestamp": right.timestamp,
+            "normalized_timestamp": clamped,
+            "delta_seconds": delta_seconds,
+            "direction": "forward",
+            "reason": "bounded_system_event_inversion",
+        })
+
+    applied.sort(key=lambda entry: entry["ordinal"])
     return normalized, applied
 
 

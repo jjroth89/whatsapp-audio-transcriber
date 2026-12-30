@@ -323,12 +323,12 @@ def stage_directory_source(
 
 
 def stage_local_source(source: Path | str, dest_dir: Path | str, **bounds) -> StagedSource:
-    """Stage a local `.zip` file or directory safely into `dest_dir`."""
+    """Stage a local ZIP archive (with or without `.zip` suffix) or directory safely into `dest_dir`."""
     path = Path(source)
     if is_symlink_or_reparse(path):
         raise ValueError("symlink or reparse point source path not permitted")
     if path.is_dir():
         return stage_directory_source(path, dest_dir, **bounds)
-    if path.is_file() and path.suffix.lower() == ".zip":
+    if path.is_file() and (path.suffix.lower() == ".zip" or zipfile.is_zipfile(path)):
         return stage_zip_source(path, dest_dir, **bounds)
     raise ValueError("source must be a local .zip archive or directory")

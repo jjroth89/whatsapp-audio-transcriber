@@ -6,12 +6,16 @@ remote STT fallback are not part of this path. A staged attempt is retained
 until its exact receipt has been verified; rerunning never loses pending work.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from hashlib import sha256
 from importlib.metadata import version
 import json
 import os
 from pathlib import Path
+import sys
+import threading
+import time
 
 from whatsapp_transcriber.data_hub.extraction_cache import ExtractionKey
 from whatsapp_transcriber.data_hub.client import Client, sha256_file, write_once
@@ -19,6 +23,34 @@ from whatsapp_transcriber.data_hub.native_extraction import normalize_native, no
 from whatsapp_transcriber.data_hub.postgres_journal import canonical, digest
 
 OCR_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
+
+_FATAL_MESSAGE_MARKERS = (
+    "cublas",
+    "cudnn",
+    "nvrtc",
+    "cudart",
+    "cuda error",
+    "cuda out of memory",
+    "out of memory",
+    "no cuda-capable",
+    "driver version is insufficient",
+    "cannot be loaded",
+    "is not found or cannot be loaded",
+    "dll load failed",
+    "failed to load",
+    "shared library",
+)
+
+
+class FatalExtractionError(RuntimeError):
+    """Unrecoverable environment/GPU error that must abort without poisoning receipts."""
+
+
+def _is_fatal_extraction_error(exc: BaseException) -> bool:
+    if isinstance(exc, (FatalExtractionError, MemoryError, ImportError, ModuleNotFoundError)):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _FATAL_MESSAGE_MARKERS)
 
 
 def local_path(root, name):
@@ -42,7 +74,8 @@ def model_fingerprint(directory):
 
 class NativeProcessors:
     def __init__(self, *, model_dir=None, ocr=False, device="cuda", compute_type="float16",
-                 batch_size=8, beam_size=5, language="pt", prompt=""):
+                 batch_size=None, beam_size=5, language="pt", prompt="",
+                 stt_workers=None, ocr_workers=None):
         self.model_dir = Path(model_dir).resolve(strict=True) if model_dir else None
         self.ocr = ocr
         self.device = device
@@ -51,71 +84,144 @@ class NativeProcessors:
         self.beam_size = beam_size
         self.language = language
         self.prompt = prompt
+        self._requested_stt_workers = stt_workers
+        self._requested_ocr_workers = ocr_workers
         self._stt_config = None
         self._ocr_config = None
         self._transcriber = None
         self._ocr_engine = None
+        self._stt_lock = threading.Lock()
+        self._ocr_lock = threading.Lock()
+
+    @property
+    def stt_workers(self) -> int:
+        if self.model_dir is None:
+            return 1
+        from whatsapp_transcriber.hardware import recommended_stt_workers
+        profile, _, _ = self._stt()
+        return recommended_stt_workers(profile, self._requested_stt_workers)
+
+    @property
+    def ocr_workers(self) -> int:
+        if not self.ocr:
+            return 1
+        if self._requested_ocr_workers is not None:
+            if type(self._requested_ocr_workers) is not int or self._requested_ocr_workers < 1:
+                raise ValueError("ocr_workers must be a positive integer")
+            return self._requested_ocr_workers
+        return max(1, min(4, (os.cpu_count() or 2) // 2))
 
     def _stt(self):
-        if self._stt_config is None:
-            from whatsapp_transcriber.hardware import detect_hardware
-            from whatsapp_transcriber import __version__
-            profile = detect_hardware(self.device, self.compute_type)
-            fingerprint = model_fingerprint(self.model_dir)
-            effective_batch = self.batch_size if profile.is_gpu else max(1, min(4, self.batch_size))
-            settings = {"wat_version": __version__, "policy": "local_whisper_native_r1",
-                "packages": {p: version(p) for p in ("faster-whisper","ctranslate2","av","tokenizers")},
-                "device": profile.device, "compute_type": profile.compute_type,
-                "batch_size": effective_batch, "beam_size": self.beam_size,
-                "language": self.language, "prompt_sha256": sha256(self.prompt.encode("utf-8")).hexdigest(),
-                "vad_retry": True, "word_timestamps": True, "temperature": 0.0}
-            self._stt_config = (profile, fingerprint, settings)
-        return self._stt_config
+        with self._stt_lock:
+            if self._stt_config is None:
+                from whatsapp_transcriber.hardware import detect_hardware, recommended_batch_size
+                from whatsapp_transcriber import __version__
+                profile = detect_hardware(self.device, self.compute_type)
+                fingerprint = model_fingerprint(self.model_dir)
+                effective_batch = recommended_batch_size(profile, self.batch_size)
+                settings = {
+                    "wat_version": __version__,
+                    "policy": "local_whisper_native_r1",
+                    "packages": {p: version(p) for p in ("faster-whisper", "ctranslate2", "av", "tokenizers")},
+                    "device": profile.device,
+                    "compute_type": profile.compute_type,
+                    "batch_size": effective_batch,
+                    "beam_size": self.beam_size,
+                    "language": self.language,
+                    "prompt_sha256": sha256(self.prompt.encode("utf-8")).hexdigest(),
+                    "vad_retry": True,
+                    "word_timestamps": True,
+                    "temperature": 0.0,
+                }
+                self._stt_config = (profile, fingerprint, settings)
+            return self._stt_config
 
     def _ocr(self):
-        if self._ocr_config is None:
-            from whatsapp_transcriber import __version__
-            from whatsapp_transcriber.ocr import MAX_DOCUMENT_BYTES, MAX_PAGES, MAX_TEXT_CHARS, PDF_RENDER_SCALE
-            self._ocr_config = {"wat_version": __version__, "policy": "native_pdf_rapidocr_r1",
-                "packages": {p: version(p) for p in ("pypdf","pypdfium2","rapidocr-onnxruntime","onnxruntime","numpy","Pillow")},
-                "max_bytes": MAX_DOCUMENT_BYTES, "max_pages": MAX_PAGES,
-                "max_aggregate_chars": MAX_TEXT_CHARS, "render_scale": PDF_RENDER_SCALE}
-        return self._ocr_config
+        with self._ocr_lock:
+            if self._ocr_config is None:
+                from whatsapp_transcriber import __version__
+                from whatsapp_transcriber.ocr import MAX_DOCUMENT_BYTES, MAX_PAGES, MAX_TEXT_CHARS, PDF_RENDER_SCALE
+                self._ocr_config = {
+                    "wat_version": __version__,
+                    "policy": "native_pdf_rapidocr_r1",
+                    "packages": {p: version(p) for p in ("pypdf", "pypdfium2", "rapidocr-onnxruntime", "onnxruntime", "numpy", "Pillow")},
+                    "max_bytes": MAX_DOCUMENT_BYTES,
+                    "max_pages": MAX_PAGES,
+                    "max_aggregate_chars": MAX_TEXT_CHARS,
+                    "render_scale": PDF_RENDER_SCALE,
+                }
+            return self._ocr_config
+
+    def _ensure_transcriber(self):
+        with self._stt_lock:
+            if self._transcriber is None:
+                from whatsapp_transcriber.backends.local_whisper import LocalWhisperTranscriber
+                from whatsapp_transcriber.hardware import recommended_stt_workers, verify_cuda_runtime
+                profile, _, settings = self._stt_config if self._stt_config is not None else self._stt()
+                if profile.is_gpu:
+                    verify_cuda_runtime()
+                workers = recommended_stt_workers(profile, self._requested_stt_workers)
+                os.environ["HF_HUB_OFFLINE"] = "1"
+                os.environ["TRANSFORMERS_OFFLINE"] = "1"
+                self._transcriber = LocalWhisperTranscriber(
+                    model_name=str(self.model_dir),
+                    device=profile.device,
+                    compute_type=profile.compute_type,
+                    batch_size=settings["batch_size"],
+                    beam_size=self.beam_size,
+                    num_workers=workers,
+                )
+            return self._transcriber
+
+    def preflight(self, kinds):
+        """Eagerly validate CUDA/DLLs and load shared model weights on the main thread before fan-out."""
+        if "stt" in kinds and self.model_dir is not None:
+            from whatsapp_transcriber.hardware import verify_cuda_runtime
+            profile, _, _ = self._stt()
+            if profile.is_gpu:
+                verify_cuda_runtime()
+            self._ensure_transcriber()
+        if "ocr" in kinds and self.ocr:
+            from whatsapp_transcriber.ocr import create_ocr_engine
+            with self._ocr_lock:
+                if self._ocr_engine is None:
+                    self._ocr_engine = create_ocr_engine()
 
     def key_for(self, cid, row):
         suffix = Path(row["attachment_filename"]).suffix.lower()
         if row["attachment_type"] == "audio" and self.model_dir is not None:
             _, fingerprint, settings = self._stt()
-            return asdict(ExtractionKey.make(cid, row["attachment_sha256"], "stt",
+            return asdict(ExtractionKey.make(
+                cid, row["attachment_sha256"], "stt",
                 "faster-whisper", settings["packages"]["faster-whisper"], fingerprint,
-                self.language, settings))
+                self.language, settings,
+            ))
         if self.ocr and suffix in OCR_EXTENSIONS and row["attachment_type"] in ("document", "image"):
             settings = {**self._ocr(), "format": suffix}
-            return asdict(ExtractionKey.make(cid, row["attachment_sha256"], "ocr",
+            return asdict(ExtractionKey.make(
+                cid, row["attachment_sha256"], "ocr",
                 "pypdf-rapidocr", settings["packages"]["rapidocr-onnxruntime"],
-                "bundled-default-models", "auto", settings))
+                "bundled-default-models", "auto", settings,
+            ))
         return None
 
     def compute(self, key, path):
         if key["kind"] == "stt":
-            from whatsapp_transcriber.backends.local_whisper import LocalWhisperTranscriber
-            profile, fingerprint, settings = self._stt()
-            if self._transcriber is None:
-                os.environ["HF_HUB_OFFLINE"] = "1"
-                os.environ["TRANSFORMERS_OFFLINE"] = "1"
-                self._transcriber = LocalWhisperTranscriber(
-                    model_name=str(self.model_dir), device=profile.device,
-                    compute_type=profile.compute_type, batch_size=settings["batch_size"],
-                    beam_size=self.beam_size)
-            raw = self._transcriber.transcribe(path, prompt=self.prompt or None, language=self.language)
+            profile, fingerprint, _ = self._stt()
+            transcriber = self._ensure_transcriber()
+            raw = transcriber.transcribe(path, prompt=self.prompt or None, language=self.language)
             # The backend engine label contains its model argument; omit local paths.
             raw = {**raw, "engine": f"faster-whisper/{fingerprint} ({profile.device}:{profile.compute_type})"}
         else:
             from whatsapp_transcriber.ocr import create_ocr_engine, extract_media_text
+
             def lazy_engine(image):
-                if self._ocr_engine is None:
-                    self._ocr_engine = create_ocr_engine()
-                return self._ocr_engine(image)
+                with self._ocr_lock:
+                    if self._ocr_engine is None:
+                        self._ocr_engine = create_ocr_engine()
+                    engine = self._ocr_engine
+                return engine(image)
+
             raw = extract_media_text(path, lazy_engine)
         return normalize_native(key["kind"], raw)
 
@@ -126,6 +232,14 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
     An ambiguous/unaccepted observation is not processed or linked. Exact staged
     requests are resumed before re-running local inference. A new retry tag
     requires the preceding default attempt to have a confirmed nonsuccess receipt.
+
+    Pipelining:
+      - Cache lookups run concurrently (bounded pool).
+      - Uncached STT jobs run on the GPU worker pool (`processors.stt_workers`)
+        while OCR jobs run concurrently on CPU workers (`processors.ocr_workers`).
+      - Fatal environment/CUDA/DLL errors abort immediately WITHOUT writing
+        `.pending.json` or committing poisoned `failed` receipts.
+      - Enrichments commit sequentially in deterministic ordinal order.
     """
     cid = pending["conversation_id"]
     root = Path(media_dir).resolve(strict=True)
@@ -135,9 +249,26 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
     stage.mkdir(parents=True, exist_ok=True)
     receipt = client.submit(pending)
     observations = pending["operation"]["observations"]
-    counts = {"accepted": len(receipt["accepted"]), "conflicts": len(receipt["conflict_ids"]),
-              "computed": 0, "cache_hits": 0, "resumed": 0, "linked_receipts": 0,
-              "success": 0, "partial": 0, "failed": 0, "skipped": 0}
+    counts = {
+        "accepted": len(receipt["accepted"]),
+        "conflicts": len(receipt["conflict_ids"]),
+        "computed": 0,
+        "cache_hits": 0,
+        "resumed": 0,
+        "linked_receipts": 0,
+        "success": 0,
+        "partial": 0,
+        "failed": 0,
+        "skipped": 0,
+    }
+
+    if retry_tag:
+        if not isinstance(retry_tag, str) or not retry_tag.strip() or len(retry_tag) > 64:
+            raise ValueError("invalid retry tag")
+
+    # Phase 1: Classify accepted occurrences (resumed vs cache-lookup).
+    items = []
+    need_cache = []
     for ordinal, mid, msg_revision in receipt["accepted"]:
         row = observations[ordinal - 1]
         if not row["attachment_filename"] or not row["attachment_sha256"]:
@@ -149,8 +280,6 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
         k = normalize_key(k)
         stem = digest({"message_id": mid, "message_revision": msg_revision, "key": k})
         if retry_tag:
-            if not isinstance(retry_tag, str) or not retry_tag.strip() or len(retry_tag) > 64:
-                raise ValueError("invalid retry tag")
             default_receipt = stage / (stem + ".receipt.json")
             if not default_receipt.is_file():
                 counts["skipped"] += 1
@@ -162,41 +291,157 @@ def process_pending(client, pending, media_dir, stage_dir, processors, retry_tag
         request_path = stage / (stem + ".pending.json")
         receipt_path = stage / (stem + ".receipt.json")
         expected = {"message_id": mid, "message_revision": msg_revision, "extraction_key": k}
+        entry = {
+            "ordinal": ordinal,
+            "row": row,
+            "key": k,
+            "stem": stem,
+            "request_path": request_path,
+            "receipt_path": receipt_path,
+            "expected": expected,
+            "op": None,
+            "status_source": None,
+        }
         if request_path.is_file():
             op = json.loads(request_path.read_text(encoding="utf-8"))
-            if any(op.get(n) != v for n,v in expected.items()):
+            if any(op.get(n) != v for n, v in expected.items()):
                 raise ValueError("staged attempt identity mismatch")
-            if op.get("request_key") != digest({"stage":stem,"result":op.get("result"),"attempt_id":op.get("attempt_id")}):
+            if op.get("request_key") != digest({"stage": stem, "result": op.get("result"), "attempt_id": op.get("attempt_id")}):
                 raise ValueError("staged request key mismatch")
-            counts["resumed"] += 1
+            entry["op"] = op
+            entry["status_source"] = "resumed"
         else:
-            cached = client.cache(cid, k)
+            need_cache.append(entry)
+        items.append(entry)
+
+    # Phase 2: Bounded concurrent cache lookups for non-resumed items.
+    to_compute_stt = []
+    to_compute_ocr = []
+    if need_cache:
+        cache_workers = min(4, len(need_cache))
+        cache_results = {}
+        if cache_workers == 1:
+            e = need_cache[0]
+            cache_results[e["stem"]] = client.cache(cid, e["key"])
+        else:
+            with ThreadPoolExecutor(max_workers=cache_workers) as pool:
+                future_map = {pool.submit(client.cache, cid, e["key"]): e["stem"] for e in need_cache}
+                for fut in as_completed(future_map):
+                    cache_results[future_map[fut]] = fut.result()
+
+        for entry in need_cache:
+            cached = cache_results[entry["stem"]]
             if cached:
-                op = {**expected, "result": None, "attempt_id": cached["attempt_id"]}
-                counts["cache_hits"] += 1
+                op = {**entry["expected"], "result": None, "attempt_id": cached["attempt_id"]}
+                op["request_key"] = digest({"stage": entry["stem"], "result": op["result"], "attempt_id": op["attempt_id"]})
+                op["base"] = 0
+                entry["op"] = op
+                entry["status_source"] = "cache_hit"
             else:
-                path = local_path(root, row["attachment_filename"])
-                if path is None or sha256_file(path) != row["attachment_sha256"]:
+                path = local_path(root, entry["row"]["attachment_filename"])
+                if path is None or sha256_file(path) != entry["row"]["attachment_sha256"]:
                     counts["skipped"] += 1
                     continue
+                entry["path"] = path
+                if entry["key"]["kind"] == "stt":
+                    to_compute_stt.append(entry)
+                else:
+                    to_compute_ocr.append(entry)
+
+    # Phase 3: Preflight (fail fast on missing DLLs / CUDA errors before launching workers).
+    kinds_needed = set()
+    if to_compute_stt:
+        kinds_needed.add("stt")
+    if to_compute_ocr:
+        kinds_needed.add("ocr")
+    if kinds_needed:
+        preflight_fn = getattr(processors, "preflight", None)
+        if callable(preflight_fn):
+            preflight_fn(kinds_needed)
+
+    # Phase 4: Execute uncached STT (GPU pool) and OCR (CPU pool) concurrently.
+    write_lock = threading.Lock()
+    progress_counts = {"stt": 0, "ocr": 0}
+    totals = {"stt": len(to_compute_stt), "ocr": len(to_compute_ocr)}
+
+    def _run_item(entry):
+        kind = entry["key"]["kind"]
+        t0 = time.monotonic()
+        try:
+            result = processors.compute(entry["key"], entry["path"])
+        except Exception as exc:
+            if _is_fatal_extraction_error(exc):
+                raise
+            result = normalize_native(kind, {"error": type(exc).__name__})
+        elapsed = time.monotonic() - t0
+        # Do not commit a result if the original changed during inference.
+        if sha256_file(entry["path"]) != entry["row"]["attachment_sha256"]:
+            raise ValueError("attachment changed during extraction")
+        op = {**entry["expected"], "result": result, "attempt_id": None}
+        op["request_key"] = digest({"stage": entry["stem"], "result": op["result"], "attempt_id": op["attempt_id"]})
+        with write_lock:
+            progress_counts[kind] += 1
+            done = progress_counts[kind]
+            tag = kind.upper()
+            print(f"[{tag} {done}/{totals[kind]}] {elapsed:.1f}s ({result['status']})", file=sys.stderr, flush=True)
+        return entry, op
+
+    if to_compute_stt or to_compute_ocr:
+        stt_max = max(1, min(len(to_compute_stt), int(getattr(processors, "stt_workers", 1)))) if to_compute_stt else 0
+        ocr_max = max(1, min(len(to_compute_ocr), int(getattr(processors, "ocr_workers", 1)))) if to_compute_ocr else 0
+        futures = []
+        fatal_error = None
+        pools = []
+        try:
+            if stt_max:
+                stt_pool = ThreadPoolExecutor(max_workers=stt_max, thread_name_prefix="wat-stt")
+                pools.append(stt_pool)
+                for entry in to_compute_stt:
+                    futures.append(stt_pool.submit(_run_item, entry))
+            if ocr_max:
+                ocr_pool = ThreadPoolExecutor(max_workers=ocr_max, thread_name_prefix="wat-ocr")
+                pools.append(ocr_pool)
+                for entry in to_compute_ocr:
+                    futures.append(ocr_pool.submit(_run_item, entry))
+
+            for fut in as_completed(futures):
                 try:
-                    result = processors.compute(k, path)
+                    entry, op = fut.result()
                 except Exception as exc:
-                    result = normalize_native(k["kind"], {"error": type(exc).__name__})
-                # Do not commit a result if the original changed during inference.
-                if sha256_file(path) != row["attachment_sha256"]:
-                    raise ValueError("attachment changed during extraction")
-                op = {**expected, "result": result, "attempt_id": None}
+                    fatal_error = exc
+                    for pending_fut in futures:
+                        pending_fut.cancel()
+                    break
+                entry["op"] = op
+                entry["status_source"] = "computed"
+        finally:
+            for pool in pools:
+                pool.shutdown(wait=(fatal_error is None), cancel_futures=(fatal_error is not None))
+
+        if fatal_error is not None:
+            raise fatal_error
+
+    # Phase 5: Persist pending ops and commit enrichments sequentially in deterministic ordinal order.
+    for entry in items:
+        if entry["op"] is None:
+            continue
+        source = entry["status_source"]
+        op = entry["op"]
+        if source == "resumed":
+            counts["resumed"] += 1
+        else:
+            if source == "cache_hit":
+                counts["cache_hits"] += 1
+            elif source == "computed":
                 counts["computed"] += 1
-            op["request_key"] = digest({"stage":stem,"result":op["result"],"attempt_id":op["attempt_id"]})
-            op["base"] = client.head(cid)
-            write_once(request_path, canonical(op))
-        # Safe retry: base may advance, but request identity and source revision
-        # remain pinned. Server rejects a changed source or reused key.
+            op = {**op, "base": client.head(cid)}
+            write_once(entry["request_path"], canonical(op))
+            entry["op"] = op
         committed = client.enrich(cid, {**op, "base": client.head(cid)})
-        write_once(receipt_path, canonical(committed))
+        write_once(entry["receipt_path"], canonical(committed))
         counts[committed["status"]] += 1
         counts["linked_receipts"] += int(committed["linked"])
+
     return counts
 
 
@@ -207,9 +452,10 @@ def main():
     parser.add_argument("--stage-dir", type=Path, required=True)
     parser.add_argument("--stt-model-dir", type=Path)
     parser.add_argument("--ocr", action="store_true")
-    parser.add_argument("--device", choices=("cuda","cpu","auto"), default="cuda")
+    parser.add_argument("--device", choices=("cuda", "cpu", "auto"), default="cuda")
     parser.add_argument("--compute-type", default="float16")
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--stt-workers", type=int, default=None)
     parser.add_argument("--beam-size", type=int, default=5)
     parser.add_argument("--language", default="pt")
     parser.add_argument("--prompt-file", type=Path)
@@ -220,12 +466,22 @@ def main():
     try:
         pending = json.loads(args.pending.read_text(encoding="utf-8"))
         prompt = args.prompt_file.read_text(encoding="utf-8") if args.prompt_file else ""
-        processors = NativeProcessors(model_dir=args.stt_model_dir, ocr=args.ocr,
-            device=args.device, compute_type=args.compute_type, batch_size=args.batch_size,
-            beam_size=args.beam_size, language=args.language, prompt=prompt)
+        processors = NativeProcessors(
+            model_dir=args.stt_model_dir,
+            ocr=args.ocr,
+            device=args.device,
+            compute_type=args.compute_type,
+            batch_size=args.batch_size,
+            beam_size=args.beam_size,
+            language=args.language,
+            prompt=prompt,
+            stt_workers=args.stt_workers,
+        )
         client = Client.from_env()
         print(canonical(process_pending(client, pending, args.media_dir, args.stage_dir, processors, args.retry_tag)))
     except Exception as exc:
+        if _is_fatal_extraction_error(exc):
+            parser.exit(1, f"Extraction worker failed: {type(exc).__name__}: {exc}\n")
         parser.exit(1, f"Extraction worker failed: {type(exc).__name__}\n")
 
 

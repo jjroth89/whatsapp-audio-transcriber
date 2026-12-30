@@ -1,9 +1,16 @@
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Dict, Any, Optional
 from .base import BaseTranscriber
-from ..hardware import detect_hardware, resolve_model_cache_dir, HardwareProfile
+from ..hardware import (
+    HardwareProfile,
+    detect_hardware,
+    recommended_batch_size,
+    recommended_stt_workers,
+    resolve_model_cache_dir,
+)
 
 class LocalWhisperTranscriber(BaseTranscriber):
     """Adaptive faster-whisper inference running on NVIDIA CUDA or fallback CPU."""
@@ -13,9 +20,10 @@ class LocalWhisperTranscriber(BaseTranscriber):
         model_name: str = "large-v3",
         device: str = "auto",
         compute_type: str = "auto",
-        batch_size: int = 8,
+        batch_size: Optional[int] = None,
         beam_size: int = 5,
-        cache_dir: Optional[Path] = None
+        cache_dir: Optional[Path] = None,
+        num_workers: Optional[int] = None,
     ):
         try:
             import ctranslate2
@@ -31,8 +39,11 @@ class LocalWhisperTranscriber(BaseTranscriber):
         self.model_name = model_name
         self.device = self.profile.device
         self.compute_type = self.profile.compute_type
-        self.batch_size = batch_size if self.profile.is_gpu else max(1, min(4, batch_size))
+        self.batch_size = recommended_batch_size(self.profile, batch_size)
+        self.num_workers = recommended_stt_workers(self.profile, num_workers)
         self.beam_size = beam_size
+        self._pipeline_cls = BatchedInferencePipeline
+        self._thread_local = threading.local()
 
         resolved_cache = resolve_model_cache_dir(cache_dir)
         download_root = str(resolved_cache) if resolved_cache else None
@@ -43,10 +54,17 @@ class LocalWhisperTranscriber(BaseTranscriber):
             device=self.device,
             compute_type=self.compute_type,
             cpu_threads=cpu_threads,
-            num_workers=2,
+            num_workers=self.num_workers,
             download_root=download_root
         )
-        self._pipeline = BatchedInferencePipeline(model=self._raw_model)
+        self._pipeline = self._get_pipeline()
+
+    def _get_pipeline(self):
+        pipeline = getattr(self._thread_local, "pipeline", None)
+        if pipeline is None:
+            pipeline = self._pipeline_cls(model=self._raw_model)
+            self._thread_local.pipeline = pipeline
+        return pipeline
 
     def transcribe(
         self,
@@ -68,7 +86,7 @@ class LocalWhisperTranscriber(BaseTranscriber):
             }
             if use_batched:
                 kwargs["batch_size"] = self.batch_size
-                seg_iter, info = self._pipeline.transcribe(str(audio_path), **kwargs)
+                seg_iter, info = self._get_pipeline().transcribe(str(audio_path), **kwargs)
             else:
                 seg_iter, info = self._raw_model.transcribe(str(audio_path), **kwargs)
 

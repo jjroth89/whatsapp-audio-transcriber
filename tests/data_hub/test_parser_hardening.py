@@ -212,6 +212,59 @@ class BoundedSystemEventInversionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not chronological"):
             parse_observations(unrecognized_sys)
 
+        # Masked user inversion with right-side system event is still rejected.
+        masked_right_user_inversion = "\n".join([
+            "15/12/2026, 16:14 - Alice: Later user message",
+            "15/12/2026, 16:10 - ~MemberA added ~MemberB.",
+            "15/12/2026, 16:12 - Bob: Earlier user message",
+        ])
+        with self.assertRaisesRegex(ValueError, "not chronological"):
+            parse_observations(masked_right_user_inversion)
+
+    def test_right_side_and_bidirectional_system_event_inversions(self):
+        chat = "\n".join([
+            "15/12/2026, 10:00 - Alice: Thread start",
+            "15/12/2026, 10:25 - ~MemberA added ~MemberB.",
+            "15/12/2026, 10:05 - Bob: PTT-20261215-WA0001.opus (file attached)",
+            "15/12/2026, 16:14 - Carol: Before system add",
+            "15/12/2026, 16:13 - ~MemberB added ~MemberC.",
+            "15/12/2026, 16:15 - Dave: Contract.pdf (file attached)",
+        ])
+        rows, meta = parse_observations_with_metadata(
+            chat,
+            attachment_hashes={3: HASH_AUDIO, 6: HASH_DOC},
+        )
+        self.assertEqual([r.ordinal for r in rows], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(rows[1].raw_timestamp, "15/12/2026 10:25")
+        self.assertEqual(rows[1].timestamp, "2026-12-15 10:05:00")
+        self.assertEqual(rows[4].raw_timestamp, "15/12/2026 16:13")
+        self.assertEqual(rows[4].timestamp, "2026-12-15 16:14:00")
+        self.assertEqual((rows[2].attachment_sha256, rows[5].attachment_sha256), (HASH_AUDIO, HASH_DOC))
+
+        norms = meta["system_event_normalizations"]
+        self.assertEqual(len(norms), 2)
+        self.assertEqual((norms[0]["ordinal"], norms[0]["direction"]), (2, "backward"))
+        self.assertEqual((norms[1]["ordinal"], norms[1]["direction"]), (5, "forward"))
+        self.assertEqual(norms[1]["delta_seconds"], 60)
+
+        # Right-side 30m boundary allowed, 31m rejected.
+        right_at_bound = "\n".join([
+            "15/12/2026, 16:30 - Alice: Before",
+            "15/12/2026, 16:00 - ~MemberA added ~MemberB.",
+            "15/12/2026, 16:31 - Bob: After",
+        ])
+        rows_b, meta_b = parse_observations_with_metadata(right_at_bound)
+        self.assertEqual(rows_b[1].timestamp, "2026-12-15 16:30:00")
+        self.assertEqual(meta_b["system_event_normalizations"][0]["delta_seconds"], MAX_SYSTEM_EVENT_INVERSION_SECONDS)
+
+        right_beyond_bound = "\n".join([
+            "15/12/2026, 16:31 - Alice: Before",
+            "15/12/2026, 16:00 - ~MemberA added ~MemberB.",
+            "15/12/2026, 16:32 - Bob: After",
+        ])
+        with self.assertRaisesRegex(ValueError, "not chronological"):
+            parse_observations(right_beyond_bound)
+
     def test_prepare_with_metadata_preserves_attachment_hashes_with_inversion(self):
         chat = "\n".join([
             "12/15/26, 10:00 - Alice: Start",
