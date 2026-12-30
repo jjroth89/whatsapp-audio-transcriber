@@ -76,3 +76,33 @@ Phase 2 adds three tables (`conversation_principal`, `conversation_metadata`, `c
    python -m whatsapp_transcriber.data_hub.auth_admin revoke-principal --principal-id <PRINCIPAL_UUID>
    ```
 5. Once DB grants are seeded and verified, `MAS_DATA_HUB_GRANTS_JSON` may be left empty so new conversations provisioned via `POST /v1/conversations` require zero env-var edits or redeploys.
+
+## Persistent Windows Producer CLI, DPAPI Credentials & Aliases (Phase 3)
+
+For a persistent local producer install (with local OCR/PDF support, keeping Hermes/CI on `pip install --no-deps -e .`):
+
+```bash
+pip install -e ".[producer]"
+# Optional GPU STT support:
+pip install -e ".[producer,cuda]"
+```
+
+- **Persistent State Directory:** Defaults to `%LOCALAPPDATA%\wat-sync` on Windows and `$XDG_CONFIG_HOME/wat-sync` (or `~/.config/wat-sync`) on POSIX. Override with `WAT_SYNC_STATE_DIR` or `--state-dir`. Stores per-conversation `date_order` settings (`conversations/<uuid>.json`), local aliases (`aliases.json`), and the default Windows DPAPI credentials file (`credentials.dpapi`).
+- **Native Windows DPAPI Credentials (Zero Extra Deps):** Store credentials encrypted under the current Windows user scope from environment variables or stdin JSON (never CLI arguments or receipts):
+  ```powershell
+  wat-sync auth store
+  # Or from JSON on stdin (must contain MAS_DATA_HUB_URL, MAS_DATA_HUB_TOKEN, optional CF Access pair):
+  Get-Content synthetic-creds.json | wat-sync auth store --from-stdin-json
+  ```
+  `wat-sync` checks `--credentials-file` / `WAT_SYNC_DPAPI_FILE`, then `MAS_DATA_HUB_*` environment variables, then `<state-dir>\credentials.dpapi` on Windows (full env-var fallback on POSIX/CI).
+- **Conversation Aliases & Ergonomics:**
+  ```bash
+  wat-sync conversations list
+  wat-sync conversations create --name "Synthetic Group"
+  wat-sync update --name "Synthetic Group" --create --source EXPORT.zip --work-dir ./sync-work
+  ```
+  `--name` resolves locally from `aliases.json` or unambiguously from authorized remote conversations (duplicate remote labels fail cleanly instead of guessing).
+- **Separated Media & Preview Flags on `wat-sync update`:**
+  - `--text-only`: Skip OCR/STT media processing entirely (cannot be combined with `--ocr` or `--stt-model-dir`).
+  - `--clean-media`: Remove temporary staged copies (`work_dir/source/media` and `work_dir/stage`) only after commit, extraction, and verified delta generation complete (`status == "completed"`). Originals and text-only receipts/deltas remain intact; failed/incomplete runs preserve staged media for `--resume`.
+  - `--dry-run`: Parse and reconcile locally, reporting planned action (`create` vs `update`), resolved `date_order`, system-event normalizations, and media counts with zero remote writes and zero deletions.

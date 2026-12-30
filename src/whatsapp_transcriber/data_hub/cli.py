@@ -13,7 +13,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import sys
 import tempfile
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -29,6 +32,13 @@ from whatsapp_transcriber.data_hub.client import (
     prepare_with_metadata,
     write_once,
 )
+from whatsapp_transcriber.data_hub.credentials import (
+    ALLOWED_CREDENTIAL_KEYS,
+    DEFAULT_CREDENTIALS_FILENAME,
+    client_from_credentials,
+    resolve_state_dir,
+    store_dpapi_credentials,
+)
 from whatsapp_transcriber.data_hub.delta_artifact import (
     render_markdown,
     validate_delta,
@@ -40,6 +50,11 @@ from whatsapp_transcriber.data_hub.postgres_journal import (
     digest,
     normalized_operation,
 )
+from whatsapp_transcriber.data_hub.windowed_reconciliation import (
+    parse_observations_with_metadata,
+)
+
+ALIAS_SCHEMA = "wat-sync-aliases-r1"
 
 DEFAULT_JOB_OPTIONS = {
     "ocr": False,
@@ -56,7 +71,74 @@ DEFAULT_JOB_OPTIONS = {
     "skip_delta": False,
     "page_size": 1000,
     "date_order": None,
+    "text_only": False,
+    "clean_media": False,
 }
+
+
+def _normalize_alias_key(name: str) -> str:
+    if type(name) is not str:
+        raise ValueError("invalid conversation name")
+    cleaned = name.strip()
+    if not cleaned or len(cleaned) > 256:
+        raise ValueError("invalid conversation name")
+    return cleaned.casefold()
+
+
+def _resolve_aliases_path(state_dir: Path | None = None) -> Path:
+    base = resolve_state_dir(state_dir)
+    target = base / "aliases.json"
+    if os.path.lexists(target) and is_symlink_or_reparse(target):
+        raise ValueError("aliases file symlink or reparse point not permitted")
+    return target
+
+
+def _load_aliases(state_dir: Path | None = None) -> dict[str, dict]:
+    path = _resolve_aliases_path(state_dir)
+    if not path.is_file():
+        return {}
+    if is_symlink_or_reparse(path):
+        raise ValueError("aliases file symlink or reparse point not permitted")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        type(data) is not dict
+        or data.get("schema") != ALIAS_SCHEMA
+        or type(data.get("aliases")) is not dict
+    ):
+        raise ValueError("invalid conversation aliases file")
+    cleaned: dict[str, dict] = {}
+    for k, entry in data["aliases"].items():
+        if (
+            type(k) is not str
+            or type(entry) is not dict
+            or type(entry.get("label")) is not str
+            or type(entry.get("conversation_id")) is not str
+        ):
+            raise ValueError("invalid conversation alias entry")
+        cid = str(UUID(entry["conversation_id"]))
+        cleaned[k] = {"label": entry["label"], "conversation_id": cid}
+    return cleaned
+
+
+def _save_alias(state_dir: Path | None, label: str, cid: str) -> dict:
+    key = _normalize_alias_key(label)
+    norm_cid = str(UUID(cid))
+    clean_label = label.strip()
+    path = _resolve_aliases_path(state_dir)
+    if os.path.lexists(path.parent) and is_symlink_or_reparse(path.parent):
+        raise ValueError("state directory symlink or reparse point not permitted")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(path) and is_symlink_or_reparse(path):
+        raise ValueError("aliases file symlink or reparse point not permitted")
+    aliases = _load_aliases(state_dir)
+    aliases[key] = {"label": clean_label, "conversation_id": norm_cid}
+    _write_atomic(path, canonical({"schema": ALIAS_SCHEMA, "aliases": aliases}))
+    return {"label": clean_label, "conversation_id": norm_cid}
+
+
+def _lookup_alias(state_dir: Path | None, name: str) -> dict | None:
+    key = _normalize_alias_key(name)
+    return _load_aliases(state_dir).get(key)
 
 
 def _resolve_conversation_state_path(
@@ -65,14 +147,8 @@ def _resolve_conversation_state_path(
     state_dir: Path | None = None,
     work_dir: Path | None = None,
 ) -> Path | None:
-    if state_dir is not None:
-        base = Path(state_dir)
-    elif os.environ.get("WAT_SYNC_STATE_DIR"):
-        base = Path(os.environ["WAT_SYNC_STATE_DIR"])
-    elif work_dir is not None:
-        base = work_dir.resolve().parent / ".wat-sync-conversations"
-    else:
-        return None
+    del work_dir  # Settings are anchored in the persistent state directory, independent of work-dir.
+    base = resolve_state_dir(state_dir) / "conversations"
     if os.path.lexists(base) and is_symlink_or_reparse(base):
         raise ValueError("conversation state directory symlink or reparse point not permitted")
     target = base / f"{cid}.json"
@@ -147,6 +223,11 @@ def _load_local_extract():
 
 
 def _resolve_job_options(args: argparse.Namespace) -> tuple[dict, str]:
+    if getattr(args, "text_only", False) and (
+        getattr(args, "ocr", False) or getattr(args, "stt_model_dir", None) is not None
+    ):
+        raise ValueError("--text-only cannot be combined with --ocr or --stt-model-dir")
+
     prompt_file = getattr(args, "prompt_file", None)
     prompt = prompt_file.read_text(encoding="utf-8") if prompt_file is not None else ""
     prompt_hash = sha256(prompt.encode("utf-8")).hexdigest()
@@ -187,6 +268,8 @@ def _resolve_job_options(args: argparse.Namespace) -> tuple[dict, str]:
             else DEFAULT_JOB_OPTIONS["page_size"]
         ),
         "date_order": getattr(args, "date_order", None),
+        "text_only": bool(getattr(args, "text_only", False)),
+        "clean_media": bool(getattr(args, "clean_media", False)),
     }
     if job["page_size"] < 1:
         raise ValueError("invalid page size")
@@ -207,6 +290,14 @@ def _reconstruct_and_validate_job(args: argparse.Namespace, state: dict, prompt_
         raise ValueError("explicit --ocr conflicts with saved job configuration")
     if getattr(args, "skip_delta", None) is True and not saved["skip_delta"]:
         raise ValueError("explicit --skip-delta conflicts with saved job configuration")
+    if getattr(args, "text_only", False) and not saved["text_only"]:
+        raise ValueError("explicit --text-only conflicts with saved job configuration")
+    if getattr(args, "text_only", False) and (
+        getattr(args, "ocr", False) or getattr(args, "stt_model_dir", None) is not None
+    ):
+        raise ValueError("--text-only cannot be combined with --ocr or --stt-model-dir")
+    if getattr(args, "clean_media", False) and not saved["clean_media"]:
+        raise ValueError("explicit --clean-media conflicts with saved job configuration")
 
     stt_arg = getattr(args, "stt_model_dir", None)
     if stt_arg is not None:
@@ -324,8 +415,83 @@ def _build_summary(
         "reconciliation": state.get("reconciliation"),
         "extraction": state.get("extraction_counts"),
         "delta": delta_info,
+        "media_cleaned": bool(state.get("media_cleaned", False)),
         "acknowledged": False,
     }
+
+
+def _make_client(args: argparse.Namespace) -> Client:
+    return client_from_credentials(
+        getattr(args, "credentials_file", None),
+        state_dir=getattr(args, "state_dir", None),
+    )
+
+
+def _resolve_target_conversation(
+    args: argparse.Namespace,
+    get_client,
+    *,
+    state_dir: Path | None,
+    dry_run: bool,
+) -> tuple[str | None, str | None, str]:
+    conv_arg = getattr(args, "conversation", None)
+    name_arg = getattr(args, "name", None)
+    create_flag = bool(getattr(args, "create", False))
+    resume_flag = bool(getattr(args, "resume", False))
+
+    if bool(conv_arg) == bool(name_arg):
+        raise ValueError("specify exactly one of --conversation or --name")
+    if create_flag and conv_arg:
+        raise ValueError("--create cannot be combined with --conversation")
+    if create_flag and resume_flag:
+        raise ValueError("--create cannot be combined with --resume")
+
+    if conv_arg:
+        return str(UUID(conv_arg)), None, "update"
+
+    key = _normalize_alias_key(name_arg)
+    clean_name = name_arg.strip()
+    local = _lookup_alias(state_dir, clean_name)
+    if local is not None:
+        return local["conversation_id"], local["label"], "update"
+
+    client = get_client()
+    remote = client.list_conversations()
+    matches = [
+        item
+        for item in remote
+        if isinstance(item, dict)
+        and isinstance(item.get("label"), str)
+        and item["label"].strip().casefold() == key
+    ]
+    if len(matches) > 1:
+        raise ValueError("ambiguous conversation label; specify --conversation UUID")
+    if len(matches) == 1:
+        cid = str(UUID(matches[0]["conversation_id"]))
+        label = matches[0]["label"].strip()
+        if not dry_run:
+            _save_alias(state_dir, label, cid)
+        return cid, label, "update"
+    if create_flag:
+        if dry_run:
+            return None, clean_name, "create"
+        created = client.create_conversation(clean_name, f"wat-sync-name:{key}")
+        _save_alias(state_dir, created["label"], created["conversation_id"])
+        return created["conversation_id"], created["label"], "create"
+    raise ValueError("unknown conversation name; pass --create to provision or use --conversation UUID")
+
+
+def _cleanup_staged_media(source_dir: Path, stage_dir: Path) -> None:
+    media_dir = source_dir / "media"
+    for target in (media_dir, stage_dir):
+        if not os.path.lexists(target):
+            continue
+        if is_symlink_or_reparse(target):
+            raise ValueError("refusing to remove symlink or reparse point during media cleanup")
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
 
 
 def run_update(
@@ -334,11 +500,78 @@ def run_update(
     client_factory=None,
     processors_factory=None,
 ) -> dict:
-    """Run fresh or resumed local ZIP/folder sync update without automatic ack."""
+    """Run fresh, dry-run, or resumed local ZIP/folder sync update without automatic ack."""
     if client_factory is None:
-        client_factory = Client.from_env
+        client_factory = lambda: _make_client(args)
 
-    cid = str(UUID(args.conversation))
+    cached_client: Client | None = None
+
+    def get_client() -> Client:
+        nonlocal cached_client
+        if cached_client is None:
+            cached_client = client_factory()
+        return cached_client
+
+    state_dir = getattr(args, "state_dir", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run and args.resume:
+        raise ValueError("--dry-run cannot be combined with --resume")
+
+    if dry_run:
+        if args.source is None:
+            raise ValueError("--source is required for --dry-run")
+        job, _ = _resolve_job_options(args)
+        cid, label, planned_action = _resolve_target_conversation(
+            args, get_client, state_dir=state_dir, dry_run=True
+        )
+        head_before = get_client().head(cid) if cid is not None else None
+        if args.base is not None and head_before is not None and args.base != head_before:
+            raise ValueError("explicit --base does not match remote head")
+        with tempfile.TemporaryDirectory(prefix="wat-sync-dry-run-") as td:
+            staged = stage_local_source(args.source, Path(td) / "source")
+            raw = staged.chat_path.read_bytes()
+            text = raw.decode("utf-8-sig")
+            saved_date_order = None
+            if cid is not None:
+                conv_state_path = _resolve_conversation_state_path(cid, state_dir=state_dir)
+                saved_date_order = _load_conversation_date_order(conv_state_path, cid)
+            effective_date_order = (
+                job["date_order"] if job["date_order"] is not None else saved_date_order
+            )
+            obs_rows, reconciliation = parse_observations_with_metadata(
+                text, date_order=effective_date_order
+            )
+            type_counts = Counter(
+                (r.attachment_type or "other") for r in obs_rows if r.attachment_filename
+            )
+            return {
+                "dry_run": True,
+                "planned_action": planned_action,
+                "conversation_id": cid,
+                "label": label,
+                "head_before": head_before,
+                "observation_count": len(obs_rows),
+                "reconciliation": reconciliation,
+                "media": {
+                    "staged_file_count": max(0, staged.file_count - 1),
+                    "attachments_by_type": dict(sorted(type_counts.items())),
+                    "text_only": job["text_only"],
+                    "planned_ocr": bool(job["ocr"] and not job["text_only"]),
+                    "planned_stt": bool(job["stt_model_dir"] and not job["text_only"]),
+                    "clean_media": job["clean_media"],
+                },
+                "acknowledged": False,
+            }
+
+    if not args.resume:
+        if args.source is None:
+            raise ValueError("--source is required for a fresh update")
+        job, prompt = _resolve_job_options(args)
+
+    cid, _, _ = _resolve_target_conversation(
+        args, get_client, state_dir=state_dir, dry_run=False
+    )
+    assert cid is not None
     work_dir = Path(args.work_dir)
     if os.path.lexists(work_dir) and is_symlink_or_reparse(work_dir):
         raise ValueError("work directory symlink or reparse point not permitted")
@@ -352,8 +585,6 @@ def run_update(
     delta_dir = work_dir / "delta"
 
     if not args.resume:
-        if args.source is None:
-            raise ValueError("--source is required for a fresh update")
         existing = [
             p
             for p in (
@@ -372,11 +603,11 @@ def run_update(
                 "work directory already contains sync state; pass --resume or use a fresh directory"
             )
         work_dir.mkdir(parents=True, exist_ok=True)
-        job, prompt = _resolve_job_options(args)
         pre_state = {
             "conversation_id": cid,
             "status": "staging",
             "job": job,
+            "media_cleaned": False,
             "acknowledged": False,
         }
         _write_atomic(state_path, canonical(pre_state))
@@ -384,12 +615,12 @@ def run_update(
             write_once(prompt_path, prompt)
 
         staged = stage_local_source(args.source, source_dir)
-        client = client_factory()
+        client = get_client()
         head_before = client.head(cid)
         if args.base is not None and args.base != head_before:
             raise ValueError("explicit --base does not match remote head")
         conv_state_path = _resolve_conversation_state_path(
-            cid, state_dir=getattr(args, "state_dir", None), work_dir=work_dir
+            cid, state_dir=state_dir, work_dir=work_dir
         )
         saved_date_order = _load_conversation_date_order(conv_state_path, cid)
         effective_date_order = (
@@ -433,6 +664,7 @@ def run_update(
             "delta_sha256": None,
             "target_revision": None,
             "current_revision": None,
+            "media_cleaned": False,
             "acknowledged": False,
         }
         _write_atomic(state_path, canonical(state))
@@ -482,20 +714,23 @@ def run_update(
         if sha256(staged_chat.read_bytes()).hexdigest() != op.get("source_sha256"):
             raise ValueError("staged chat checksum mismatches pending proposal")
 
-        staged_media_dir = (source_resolved / "media").resolve(strict=True)
-        if not staged_media_dir.is_dir() or staged_media_dir.parent != source_resolved:
-            raise ValueError("staged media directory missing or unsafe")
-        if (
-            prepare(
-                cid,
-                op["base"],
-                staged_chat,
-                staged_media_dir,
-                date_order=job["date_order"],
-            )["operation"]
-            != op
-        ):
-            raise ValueError("staged source observations or attachment hashes do not match pending proposal")
+        if state.get("status") == "completed" and state.get("media_cleaned") is True:
+            staged_media_dir = source_resolved / "media"
+        else:
+            staged_media_dir = (source_resolved / "media").resolve(strict=True)
+            if not staged_media_dir.is_dir() or staged_media_dir.parent != source_resolved:
+                raise ValueError("staged media directory missing or unsafe")
+            if (
+                prepare(
+                    cid,
+                    op["base"],
+                    staged_chat,
+                    staged_media_dir,
+                    date_order=job["date_order"],
+                )["operation"]
+                != op
+            ):
+                raise ValueError("staged source observations or attachment hashes do not match pending proposal")
 
         if args.source is not None:
             with tempfile.TemporaryDirectory(prefix="wat-sync-verify-") as tmp:
@@ -527,7 +762,7 @@ def run_update(
                 cid, state, receipt, pending_path, receipt_path, delta_info
             )
 
-        client = client_factory()
+        client = get_client()
 
     # Commit phase (idempotent even after unknown prior response).
     if receipt_path.is_file():
@@ -554,7 +789,7 @@ def run_update(
     # Local extraction phase (skipped if already recorded before interruption).
     if state.get("status") == "committed":
         extraction_counts = None
-        if job["stt_model_dir"] or job["ocr"]:
+        if not job["text_only"] and (job["stt_model_dir"] or job["ocr"]):
             NativeProcessors, _, process_pending = _load_local_extract()
             if processors_factory is None:
                 processors_factory = NativeProcessors
@@ -653,6 +888,10 @@ def run_update(
         "acknowledged": False,
     }
     _write_atomic(state_path, canonical(state))
+    if job["clean_media"] and not state.get("media_cleaned"):
+        _cleanup_staged_media(source_dir, stage_dir)
+        state = {**state, "media_cleaned": True}
+        _write_atomic(state_path, canonical(state))
     return _build_summary(cid, state, receipt, pending_path, receipt_path, delta_info)
 
 
@@ -669,6 +908,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("head", help="Fetch current conversation head revision.")
     p.add_argument("--conversation", required=True)
     p.add_argument("--json", action="store_true", dest="as_json")
+    p.add_argument("--credentials-file", type=Path, default=None)
+    p.add_argument("--state-dir", type=Path, default=None)
 
     p = sub.add_parser("prepare", help="Prepare a local text/hash import proposal.")
     p.add_argument("--conversation", required=True)
@@ -682,6 +923,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("submit", help="Submit a prepared pending proposal.")
     p.add_argument("--pending", type=Path, required=True)
     p.add_argument("--receipt", type=Path, required=True)
+    p.add_argument("--credentials-file", type=Path, default=None)
+    p.add_argument("--state-dir", type=Path, default=None)
 
     p = sub.add_parser("fetch", help="Fetch and verify a revision delta JSON + Markdown.")
     p.add_argument("--conversation", required=True)
@@ -689,6 +932,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", type=int)
     p.add_argument("--json-out", type=Path, required=True)
     p.add_argument("--markdown-out", type=Path, required=True)
+    p.add_argument("--credentials-file", type=Path, default=None)
+    p.add_argument("--state-dir", type=Path, default=None)
 
     p = sub.add_parser("fetch-pages", help="Stream and verify a paginated revision range.")
     p.add_argument("--conversation", required=True)
@@ -696,18 +941,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", type=int)
     p.add_argument("--page-size", type=int, default=1000)
     p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--credentials-file", type=Path, default=None)
+    p.add_argument("--state-dir", type=Path, default=None)
 
     p = sub.add_parser("extract", help="Run local STT/OCR enrichment for committed observations.")
     p.add_argument("--pending", type=Path, required=True)
     p.add_argument("--media-dir", type=Path, required=True)
     p.add_argument("--stage-dir", type=Path, required=True)
+    p.add_argument("--credentials-file", type=Path, default=None)
+    p.add_argument("--state-dir", type=Path, default=None)
     _add_extract_flags(p, for_update=False)
+
+    p_conv = sub.add_parser("conversations", help="List or provision remote conversations and local aliases.")
+    conv_sub = p_conv.add_subparsers(dest="conversations_command", required=True)
+    p_cl = conv_sub.add_parser("list", help="List authorized remote conversations.")
+    p_cl.add_argument("--credentials-file", type=Path, default=None)
+    p_cl.add_argument("--state-dir", type=Path, default=None)
+    p_cc = conv_sub.add_parser("create", help="Idempotently create a conversation and save a local alias.")
+    p_cc.add_argument("--name", required=True)
+    p_cc.add_argument("--idempotency-key", default=None)
+    p_cc.add_argument("--credentials-file", type=Path, default=None)
+    p_cc.add_argument("--state-dir", type=Path, default=None)
+
+    p_auth = sub.add_parser("auth", help="Manage native Windows DPAPI credentials.")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
+    p_as = auth_sub.add_parser("store", help="Encrypt and store MAS_DATA_HUB_* credentials using Windows DPAPI.")
+    p_as.add_argument("--credentials-file", type=Path, default=None)
+    p_as.add_argument("--state-dir", type=Path, default=None)
+    p_as.add_argument("--from-stdin-json", action="store_true")
 
     p = sub.add_parser(
         "update",
         help="Safely stage a local WhatsApp ZIP or directory, submit, optionally extract, and fetch verified delta.",
     )
-    p.add_argument("--conversation", required=True)
+    p.add_argument("--conversation", default=None)
+    p.add_argument("--name", default=None)
+    p.add_argument("--create", action="store_true")
     p.add_argument("--source", type=Path, default=None)
     p.add_argument("--work-dir", type=Path, required=True)
     p.add_argument("--base", type=int, default=None)
@@ -717,6 +986,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-delta", action="store_true", default=None)
     p.add_argument("--date-order", choices=("dmy", "mdy"), default=None)
     p.add_argument("--state-dir", type=Path, default=None)
+    p.add_argument("--credentials-file", type=Path, default=None)
+    p.add_argument("--text-only", action="store_true", default=False)
+    p.add_argument("--clean-media", action="store_true", default=False)
+    p.add_argument("--dry-run", action="store_true", default=False)
     _add_extract_flags(p, for_update=True)
 
     return parser
@@ -758,12 +1031,42 @@ def main(argv: list[str] | None = None) -> None:
         if args.command == "extract" and not args.stt_model_dir and not args.ocr:
             parser.error("select --stt-model-dir and/or --ocr")
 
+        if args.command == "auth":
+            if args.auth_command == "store":
+                if args.from_stdin_json:
+                    payload = json.loads(sys.stdin.read())
+                else:
+                    payload = {
+                        k: os.environ[k]
+                        for k in sorted(ALLOWED_CREDENTIAL_KEYS)
+                        if os.environ.get(k)
+                    }
+                target = (
+                    Path(args.credentials_file)
+                    if args.credentials_file is not None
+                    else Path(os.environ["WAT_SYNC_DPAPI_FILE"])
+                    if os.environ.get("WAT_SYNC_DPAPI_FILE")
+                    else resolve_state_dir(args.state_dir) / DEFAULT_CREDENTIALS_FILENAME
+                )
+                print(canonical(store_dpapi_credentials(target, payload)))
+                return
+
         if args.command == "update":
             summary = run_update(args)
             print(canonical(summary))
             return
 
-        client = Client.from_env()
+        client = _make_client(args)
+        if args.command == "conversations":
+            if args.conversations_command == "list":
+                print(canonical({"conversations": client.list_conversations()}))
+            elif args.conversations_command == "create":
+                key = _normalize_alias_key(args.name)
+                ikey = args.idempotency_key or f"wat-sync-name:{key}"
+                created = client.create_conversation(args.name.strip(), ikey)
+                _save_alias(args.state_dir, created["label"], created["conversation_id"])
+                print(canonical(created))
+            return
         if args.command == "submit":
             if args.pending.stat().st_size > MAX_BODY:
                 raise ValueError("pending proposal exceeds bound")

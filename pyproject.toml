@@ -46,6 +46,16 @@ ocr = [
   "Pillow>=10.0,<13.0",
 ]
 
+# Optional Micelio Data Hub persistent Windows producer extras (local OCR/PDF).
+# Combine with `cuda` if GPU STT acceleration is desired: `pip install -e ".[producer,cuda]"`.
+producer = [
+  "pypdf>=5.0,<7.0",
+  "pypdfium2>=4.30,<6.0",
+  "rapidocr-onnxruntime>=1.4.0,<1.5.0",
+  "numpy>=1.24,<3.0",
+  "Pillow>=10.0,<13.0",
+]
+
 # Optional Micelio Data Hub Conversation Sync API server runtime (pinned).
 service = [
   "fastapi==0.165.0",

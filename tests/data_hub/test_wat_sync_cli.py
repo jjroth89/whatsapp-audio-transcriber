@@ -134,8 +134,14 @@ class WatSyncCliTests(unittest.TestCase):
     def _env_and_proxy(self, token=None):
         tok = token or self.writer_token
         proxy = _TestClientProxy(self.tc, tok)
-        with patch("whatsapp_transcriber.data_hub.client.Client.from_env", return_value=proxy):
-            yield proxy
+        state_dir = getattr(self, "_state_dir", None)
+        if state_dir is None:
+            self._state_tmp = tempfile.TemporaryDirectory(prefix="wat-cli-state-")
+            self.addCleanup(self._state_tmp.cleanup)
+            self._state_dir = self._state_tmp.name
+        with patch.dict(os.environ, {"WAT_SYNC_STATE_DIR": self._state_dir}, clear=False):
+            with patch("whatsapp_transcriber.data_hub.client.Client.from_env", return_value=proxy):
+                yield proxy
 
     def test_update_zip_folder_resume_and_mismatch_guards(self):
         chat_a = "01/01/2026, 10:00 - Ana: Primeiro\n01/01/2026, 10:01 - Bia: PTT-1.opus (arquivo anexado)\n"

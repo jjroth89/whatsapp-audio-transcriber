@@ -267,8 +267,14 @@ class WatSyncParserHardeningCliTests(unittest.TestCase):
     @contextlib.contextmanager
     def _env_and_proxy(self):
         proxy = _TestClientProxy(self.tc, self.writer_token)
-        with patch("whatsapp_transcriber.data_hub.client.Client.from_env", return_value=proxy):
-            yield proxy
+        state_dir = getattr(self, "_state_dir", None)
+        if state_dir is None:
+            self._state_tmp = tempfile.TemporaryDirectory(prefix="wat-ph-state-")
+            self.addCleanup(self._state_tmp.cleanup)
+            self._state_dir = self._state_tmp.name
+        with patch.dict("os.environ", {"WAT_SYNC_STATE_DIR": self._state_dir}, clear=False):
+            with patch("whatsapp_transcriber.data_hub.client.Client.from_env", return_value=proxy):
+                yield proxy
 
     def test_saved_date_order_reused_across_incremental_syncs_and_receipt_reports_inversion(self):
         # First export: MDY with bounded system-event inversion + adjacent OCR attachment.
