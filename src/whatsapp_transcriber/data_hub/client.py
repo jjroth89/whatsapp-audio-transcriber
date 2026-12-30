@@ -203,9 +203,15 @@ class Client:
             access_client_secret=os.environ.get("MAS_DATA_HUB_CF_ACCESS_CLIENT_SECRET"),
         )
 
-    def request(self, cid: str, suffix: str, payload=None):
-        cid = str(UUID(cid))
-        url = self.endpoint + "/v1/conversations/" + cid + "/" + suffix
+    def _request_path(
+        self,
+        path: str,
+        *,
+        method: str | None = None,
+        payload=None,
+        ok_statuses: tuple[int, ...] = (200,),
+    ):
+        url = self.endpoint + path
         body = None if payload is None else canonical(payload).encode("utf-8")
         if body is not None and len(body) > MAX_BODY:
             raise ValueError("request exceeds bound")
@@ -216,12 +222,11 @@ class Client:
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
+        req = Request(url, data=body, headers=headers, method=method)
         try:
-            with self.opener.open(
-                Request(url, data=body, headers=headers), timeout=60
-            ) as response:
+            with self.opener.open(req, timeout=60) as response:
                 if (
-                    response.status != 200
+                    response.status not in ok_statuses
                     or response.headers.get_content_type() != "application/json"
                 ):
                     raise ValueError("unexpected Data Hub response")
@@ -232,6 +237,77 @@ class Client:
         except HTTPError as exc:
             # Never log remote bodies, token, or content. Keep pending files.
             raise RuntimeError(f"Data Hub request rejected (HTTP {exc.code})") from None
+
+    def request(self, cid: str, suffix: str, payload=None):
+        cid = str(UUID(cid))
+        return self._request_path(
+            "/v1/conversations/" + cid + "/" + suffix,
+            payload=payload,
+        )
+
+    def create_conversation(
+        self,
+        label: str,
+        idempotency_key: str,
+        *,
+        metadata: dict | None = None,
+    ) -> dict:
+        if type(label) is not str or not label.strip() or len(label.strip()) > 256:
+            raise ValueError("invalid label")
+        if (
+            type(idempotency_key) is not str
+            or not idempotency_key.strip()
+            or len(idempotency_key) > 256
+        ):
+            raise ValueError("invalid idempotency_key")
+        payload: dict = {
+            "label": label.strip(),
+            "idempotency_key": idempotency_key,
+        }
+        if metadata is not None:
+            if type(metadata) is not dict:
+                raise ValueError("metadata must be an object")
+            payload["metadata"] = metadata
+        result = self._request_path(
+            "/v1/conversations",
+            method="POST",
+            payload=payload,
+            ok_statuses=(200, 201),
+        )
+        required = {
+            "conversation_id",
+            "label",
+            "owner_principal_id",
+            "idempotency_key",
+            "metadata",
+            "created_at",
+            "permissions",
+            "created",
+        }
+        if type(result) is not dict or not required <= result.keys():
+            raise ValueError("invalid create conversation receipt")
+        str(UUID(result["conversation_id"]))
+        str(UUID(result["owner_principal_id"]))
+        if (
+            type(result["label"]) is not str
+            or type(result["idempotency_key"]) is not str
+            or type(result["metadata"]) is not dict
+            or type(result["created_at"]) is not str
+            or type(result["permissions"]) is not list
+            or any(type(p) is not str for p in result["permissions"])
+            or type(result["created"]) is not bool
+        ):
+            raise ValueError("invalid create conversation receipt")
+        return result
+
+    def list_conversations(self) -> list[dict]:
+        value = self._request_path("/v1/conversations", method="GET")
+        if (
+            type(value) is not dict
+            or type(value.get("conversations")) is not list
+        ):
+            raise ValueError("invalid conversation list response")
+        return value["conversations"]
 
     def head(self, cid: str) -> int:
         cid = str(UUID(cid))

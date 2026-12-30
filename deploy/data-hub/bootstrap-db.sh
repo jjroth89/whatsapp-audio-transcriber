@@ -33,5 +33,10 @@ GRANT UPDATE (revision,digest) ON conversation_checkpoint TO conversation_app;
 GRANT SELECT, INSERT ON conversation_message_version, conversation_import, conversation_import_key, conversation_import_link,
     conversation_extraction_link, conversation_enrichment_request, conversation_ack TO conversation_app;
 GRANT SELECT, INSERT ON conversation_command, conversation_event, conversation_extraction TO conversation_app;
+GRANT SELECT, INSERT ON conversation_principal TO conversation_app;
+GRANT UPDATE (label, consumer, metadata, revoked_at) ON conversation_principal TO conversation_app;
+GRANT SELECT, INSERT ON conversation_metadata TO conversation_app;
+GRANT SELECT, INSERT, DELETE ON conversation_grant TO conversation_app;
+GRANT UPDATE (permissions, consumer, granted_at, granted_by_principal_id) ON conversation_grant TO conversation_app;
 RESET ROLE;
 SQL

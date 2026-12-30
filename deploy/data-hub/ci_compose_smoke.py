@@ -84,6 +84,9 @@ for statement in (
     "UPDATE conversation_message_version SET version=version WHERE false",
     "UPDATE conversation_conflict SET record=record WHERE false",
     "DELETE FROM conversation_ack WHERE false",
+    "DELETE FROM conversation_principal WHERE false",
+    "UPDATE conversation_principal SET role='admin' WHERE false",
+    "DELETE FROM conversation_metadata WHERE false",
     "CREATE TABLE forbidden(id int)",
 ):
     try:

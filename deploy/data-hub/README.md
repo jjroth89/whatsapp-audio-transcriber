@@ -41,3 +41,38 @@ Supported `wat-sync` commands:
 - **Operator-Only Cluster Admin vs Per-Project Roles:** `POSTGRES_USER=data_hub_admin` (`MAS_DATA_HUB_ADMIN_PASSWORD`) is reserved strictly for operator administration and provisioning. `bootstrap-db.sh` revokes `PUBLIC` `CONNECT`/`TEMPORARY` across `postgres`, `template1`, and project DBs, and provisions dedicated non-superuser roles (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`): `conversation_owner` (owns `conversation_sync` DB/schema) and `conversation_app` (`NOLOGIN` runtime role enabled via protected operator secret injection). Future onboarded MAS projects must receive their own distinct `<project>_owner`, `<project>_app`, and logical DB.
 - **Zero Public Ports & Persistent Origin Alias:** Compose with `-f compose.yml -f compose.origin.yml` using `MAS_DATA_HUB_ORIGIN_NETWORK` and `MAS_DATA_HUB_API_ALIAS` (`mas-data-hub-api` default) so the private alias survives container replacement while keeping `db` strictly on `data_hub_internal`.
 - **Legacy Cutover Migration (Operator Dump Acceptance Mandatory):** Synthetic CI verifies `migrate_legacy_wat_evidence.sql` against the verbatim `9fa71b58` schema, bidirectional `EXCEPT ALL` payload parity across all 14 tables, and `PUBLIC` isolation. Operator acceptance against the actual protected legacy `pg_dump` remains mandatory before retiring any legacy route: never rename or drop the old DB/volume; restore with `pg_restore --no-owner --no-privileges --role=conversation_owner -U data_hub_admin -d conversation_sync legacy.dump` and run `migrate_legacy_wat_evidence.sql`.
+
+## Database-Backed Authorization & Dynamic Provisioning (Phase 2)
+
+Phase 2 adds three tables (`conversation_principal`, `conversation_metadata`, `conversation_grant`) without altering existing journal tables or legacy migration parity. Existing `MAS_DATA_HUB_GRANTS_JSON` entries continue to work alongside database grants during migration, while database principal revocation strictly overrides legacy env grants for the same token hash.
+
+### Upgrade & Operator Seeding Workflow (Synthetic Example)
+
+1. Apply the idempotent schema upgrade on an existing pre-Phase-2 database:
+   ```bash
+   psql -v ON_ERROR_STOP=1 -U data_hub_admin -d conversation_sync \
+     -c "SET search_path TO conversation_sync, pg_catalog;" -f deploy/data-hub/migrate_auth_v2.sql
+   ```
+2. Register principals using token SHA-256 hashes or protected environment variables (never pass raw tokens as CLI arguments):
+   ```bash
+   # Producer principal (can create new conversations and manage only its own newly created ones)
+   python -m whatsapp_transcriber.data_hub.auth_admin create-principal \
+     --role producer --label synthetic-producer --token-env PRODUCER_TOKEN
+
+   # Consumer principal (read / consumer-bound ack only; cannot create or mutate conversations)
+   python -m whatsapp_transcriber.data_hub.auth_admin create-principal \
+     --role consumer --label synthetic-consumer --consumer consumer-alpha --token-env CONSUMER_TOKEN
+   ```
+3. Optionally migrate existing `MAS_DATA_HUB_GRANTS_JSON` grants idempotently:
+   ```bash
+   python -m whatsapp_transcriber.data_hub.auth_admin import-legacy-grants --grants-env MAS_DATA_HUB_GRANTS_JSON
+   ```
+4. Grant or revoke explicit access on pre-existing or newly provisioned conversations (admin-only):
+   ```bash
+   python -m whatsapp_transcriber.data_hub.auth_admin grant \
+     --principal-id <CONSUMER_UUID> --conversation <CONVERSATION_UUID> --permissions read,ack --consumer consumer-alpha
+   python -m whatsapp_transcriber.data_hub.auth_admin revoke-grant \
+     --principal-id <CONSUMER_UUID> --conversation <CONVERSATION_UUID>
+   python -m whatsapp_transcriber.data_hub.auth_admin revoke-principal --principal-id <PRINCIPAL_UUID>
+   ```
+5. Once DB grants are seeded and verified, `MAS_DATA_HUB_GRANTS_JSON` may be left empty so new conversations provisioned via `POST /v1/conversations` require zero env-var edits or redeploys.

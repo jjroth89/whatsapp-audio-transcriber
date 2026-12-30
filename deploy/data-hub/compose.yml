@@ -25,7 +25,7 @@ services:
     environment:
       MAS_DATA_HUB_DATABASE_DSN: ${MAS_DATA_HUB_DATABASE_DSN:?restricted conversation_app DSN required}
       MAS_DATA_HUB_DB_SCHEMA: conversation_sync
-      MAS_DATA_HUB_GRANTS_JSON: ${MAS_DATA_HUB_GRANTS_JSON:?explicit scoped token hashes required}
+      MAS_DATA_HUB_GRANTS_JSON: ${MAS_DATA_HUB_GRANTS_JSON:-}
     depends_on:
       db:
         condition: service_healthy

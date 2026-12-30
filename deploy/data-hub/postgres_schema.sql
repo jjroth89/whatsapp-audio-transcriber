@@ -123,3 +123,40 @@ CREATE TABLE conversation_ack (
 );
 -- Used to stream the immutable extraction set for a revision range.
 CREATE INDEX conversation_event_attempt ON conversation_event(conversation_id, revision, (payload->>'attempt_id')) WHERE kind='enrichment';
+
+-- Phase 2: Database-backed authorization and dynamic conversation provisioning.
+-- Kept in separate tables so existing `conversation` row parity with legacy migrations is unchanged.
+CREATE TABLE IF NOT EXISTS conversation_principal (
+    principal_id uuid PRIMARY KEY,
+    token_sha256 text NOT NULL UNIQUE CHECK (token_sha256 ~ '^[0-9a-f]{64}$'),
+    role text NOT NULL CHECK (role IN ('producer', 'consumer', 'admin')),
+    label text NOT NULL CHECK (btrim(label) <> '' AND char_length(label) <= 256),
+    consumer text CHECK (consumer IS NULL OR (btrim(consumer) <> '' AND char_length(consumer) <= 256)),
+    metadata jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object'),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS conversation_metadata (
+    conversation_id uuid PRIMARY KEY REFERENCES conversation(id),
+    label text NOT NULL CHECK (btrim(label) <> '' AND char_length(label) <= 256),
+    owner_principal_id uuid NOT NULL REFERENCES conversation_principal(principal_id),
+    idempotency_key text NOT NULL CHECK (btrim(idempotency_key) <> '' AND char_length(idempotency_key) <= 256),
+    request_digest text NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$'),
+    metadata jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object'),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (owner_principal_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS conversation_grant (
+    principal_id uuid NOT NULL REFERENCES conversation_principal(principal_id),
+    conversation_id uuid NOT NULL REFERENCES conversation(id),
+    permissions text[] NOT NULL CHECK (
+        cardinality(permissions) > 0
+        AND permissions <@ ARRAY['read', 'import', 'enrich', 'cache', 'resolve', 'ack']::text[]
+    ),
+    consumer text CHECK (consumer IS NULL OR (btrim(consumer) <> '' AND char_length(consumer) <= 256)),
+    granted_at timestamptz NOT NULL DEFAULT now(),
+    granted_by_principal_id uuid REFERENCES conversation_principal(principal_id),
+    PRIMARY KEY (principal_id, conversation_id),
+    CHECK (NOT ('ack' = ANY(permissions)) OR consumer IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS conversation_grant_conversation ON conversation_grant(conversation_id);

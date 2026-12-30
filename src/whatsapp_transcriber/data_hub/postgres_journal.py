@@ -3,7 +3,7 @@ import json
 import re
 from dataclasses import asdict, is_dataclass, fields
 from hashlib import sha256
-from uuid import UUID
+from uuid import UUID, uuid4
 from contextlib import contextmanager
 from threading import Lock
 from whatsapp_transcriber.data_hub.materialized_state import StateTransaction
@@ -16,6 +16,66 @@ MAX_BODY = 16 * 1024 * 1024
 MAX_DELTA_EVENTS = 20000
 MAX_PAGE_BYTES = 24 * 1024 * 1024
 MAX_PAGE_EVENTS = 1000
+MAX_METADATA_BYTES = 16384
+VALID_ROLES = ("producer", "consumer", "admin")
+VALID_PERMISSIONS = frozenset({"read", "import", "enrich", "cache", "resolve", "ack"})
+CONSUMER_ALLOWED_PERMISSIONS = frozenset({"read", "ack"})
+PRODUCER_DEFAULT_PERMISSIONS = ("cache", "enrich", "import", "read", "resolve")
+
+
+def _validate_label(value):
+    if type(value) is not str:
+        raise ValueError("invalid label")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 256:
+        raise ValueError("invalid label")
+    return cleaned
+
+
+def _validate_optional_name(value, field_name="consumer"):
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ValueError(f"invalid {field_name}")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 256:
+        raise ValueError(f"invalid {field_name}")
+    return cleaned
+
+
+def _validate_metadata(value):
+    if value is None:
+        return {}
+    if type(value) is not dict:
+        raise ValueError("metadata must be an object")
+    raw = canonical(value)
+    if len(raw.encode("utf-8")) > MAX_METADATA_BYTES:
+        raise ValueError("metadata too large")
+    return json.loads(raw)
+
+
+def _normalize_permissions(role, permissions, consumer=None):
+    if role not in VALID_ROLES:
+        raise ValueError("invalid role")
+    if not isinstance(permissions, (list, tuple, set, frozenset)) or not permissions:
+        raise ValueError("invalid permissions")
+    if any(type(p) is not str for p in permissions):
+        raise ValueError("invalid permissions")
+    perms = frozenset(permissions)
+    if not perms <= VALID_PERMISSIONS:
+        raise ValueError("unknown permission")
+    if role == "consumer" and not perms <= CONSUMER_ALLOWED_PERMISSIONS:
+        raise ValueError("consumer principal cannot hold producer permissions")
+    bound_consumer = _validate_optional_name(consumer, "consumer")
+    if "ack" in perms and bound_consumer is None:
+        raise ValueError("ack grant requires bound consumer")
+    return tuple(sorted(perms)), bound_consumer
+
+
+def _iso_ts(value):
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
 def canonical(value):
@@ -240,10 +300,316 @@ class PostgresJournal:
 
     def ready(self):
         with self.connect() as conn:
-            for name in ("conversation","conversation_command","conversation_event","conversation_extraction","conversation_message","conversation_message_version","conversation_conflict","conversation_import","conversation_import_key","conversation_import_link","conversation_extraction_link","conversation_enrichment_request","conversation_checkpoint","conversation_ack"):
+            for name in ("conversation","conversation_command","conversation_event","conversation_extraction","conversation_message","conversation_message_version","conversation_conflict","conversation_import","conversation_import_key","conversation_import_link","conversation_extraction_link","conversation_enrichment_request","conversation_checkpoint","conversation_ack","conversation_principal","conversation_metadata","conversation_grant"):
                 # Names are fixed code constants, not request input.
                 conn.execute("SELECT 1 FROM " + name + " LIMIT 1").fetchone()
         return True
+
+    def _principal_dict(self, row):
+        pid, thash, role, label, consumer, metadata, created_at, revoked_at = row
+        return {
+            "principal_id": str(pid),
+            "token_sha256": thash,
+            "role": role,
+            "label": label,
+            "consumer": consumer,
+            "metadata": metadata if metadata is not None else {},
+            "created_at": _iso_ts(created_at),
+            "revoked_at": _iso_ts(revoked_at),
+            "active": revoked_at is None,
+        }
+
+    def authenticate_principal(self, token_sha256):
+        thash = hash_value(token_sha256)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT principal_id, token_sha256, role, label, consumer, metadata, created_at, revoked_at "
+                "FROM conversation_principal WHERE token_sha256=%s",
+                (thash,),
+            ).fetchone()
+            return self._principal_dict(row) if row else None
+
+    def authorize_db_grant(self, principal_id, conversation_id, permission):
+        pid, cid = scope_id(principal_id), scope_id(conversation_id)
+        if permission not in VALID_PERMISSIONS:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT p.principal_id, p.role, p.consumer, g.permissions, g.consumer "
+                "FROM conversation_grant g "
+                "JOIN conversation_principal p ON p.principal_id = g.principal_id "
+                "WHERE g.principal_id=%s AND g.conversation_id=%s AND p.revoked_at IS NULL",
+                (pid, cid),
+            ).fetchone()
+            if not row:
+                return None
+            _, role, p_consumer, perms, g_consumer = row
+            perms_set = frozenset(perms or ())
+            if permission not in perms_set:
+                return None
+            if role == "consumer" and permission not in CONSUMER_ALLOWED_PERMISSIONS:
+                return None
+            return {
+                "principal_id": pid,
+                "conversation_id": cid,
+                "role": role,
+                "permissions": sorted(perms_set),
+                "consumer": g_consumer or p_consumer,
+            }
+
+    def create_principal(
+        self,
+        token_sha256,
+        role,
+        label,
+        *,
+        consumer=None,
+        metadata=None,
+        principal_id=None,
+    ):
+        thash = hash_value(token_sha256)
+        if role not in VALID_ROLES:
+            raise ValueError("invalid role")
+        clean_label = _validate_label(label)
+        clean_consumer = _validate_optional_name(consumer, "consumer")
+        clean_meta = _validate_metadata(metadata)
+        requested_pid = scope_id(principal_id) if principal_id is not None else None
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT principal_id, token_sha256, role, label, consumer, metadata, created_at, revoked_at "
+                "FROM conversation_principal WHERE token_sha256=%s FOR UPDATE",
+                (thash,),
+            ).fetchone()
+            if existing is not None:
+                cur = self._principal_dict(existing)
+                if (
+                    (requested_pid is not None and cur["principal_id"] != requested_pid)
+                    or cur["role"] != role
+                    or cur["label"] != clean_label
+                    or cur["consumer"] != clean_consumer
+                    or cur["metadata"] != clean_meta
+                ):
+                    raise ValueError("token_sha256 already registered with different attributes")
+                return {**cur, "created": False}
+            pid = requested_pid or str(uuid4())
+            row = conn.execute(
+                "INSERT INTO conversation_principal(principal_id, token_sha256, role, label, consumer, metadata) "
+                "VALUES (%s, %s, %s, %s, %s, %s::jsonb) "
+                "RETURNING principal_id, token_sha256, role, label, consumer, metadata, created_at, revoked_at",
+                (pid, thash, role, clean_label, clean_consumer, canonical(clean_meta)),
+            ).fetchone()
+            return {**self._principal_dict(row), "created": True}
+
+    def revoke_principal(self, principal_id):
+        pid = scope_id(principal_id)
+        with self.connect() as conn:
+            row = conn.execute(
+                "UPDATE conversation_principal SET revoked_at = COALESCE(revoked_at, now()) "
+                "WHERE principal_id=%s "
+                "RETURNING principal_id, token_sha256, role, label, consumer, metadata, created_at, revoked_at",
+                (pid,),
+            ).fetchone()
+            if not row:
+                raise ValueError("unknown principal")
+            return self._principal_dict(row)
+
+    def grant_conversation(
+        self,
+        principal_id,
+        conversation_id,
+        permissions,
+        *,
+        consumer=None,
+        granted_by_principal_id=None,
+    ):
+        pid, cid = scope_id(principal_id), scope_id(conversation_id)
+        granter_id = scope_id(granted_by_principal_id) if granted_by_principal_id is not None else None
+        with self.connect() as conn:
+            prow = conn.execute(
+                "SELECT role, consumer, revoked_at FROM conversation_principal WHERE principal_id=%s FOR UPDATE",
+                (pid,),
+            ).fetchone()
+            if not prow:
+                raise ValueError("unknown principal")
+            role, p_consumer, revoked_at = prow
+            if revoked_at is not None:
+                raise ValueError("cannot grant conversation to revoked principal")
+            effective_consumer = consumer if consumer is not None else p_consumer
+            norm_perms, bound_consumer = _normalize_permissions(role, permissions, effective_consumer)
+            conn.execute("INSERT INTO conversation(id) VALUES (%s) ON CONFLICT DO NOTHING", (cid,))
+            row = conn.execute(
+                "INSERT INTO conversation_grant(principal_id, conversation_id, permissions, consumer, granted_by_principal_id) "
+                "VALUES (%s, %s, %s, %s, %s) "
+                "ON CONFLICT (principal_id, conversation_id) DO UPDATE SET "
+                "permissions=EXCLUDED.permissions, consumer=EXCLUDED.consumer, "
+                "granted_at=now(), granted_by_principal_id=EXCLUDED.granted_by_principal_id "
+                "RETURNING principal_id, conversation_id, permissions, consumer, granted_at, granted_by_principal_id",
+                (pid, cid, list(norm_perms), bound_consumer, granter_id),
+            ).fetchone()
+            return {
+                "principal_id": str(row[0]),
+                "conversation_id": str(row[1]),
+                "permissions": sorted(row[2]),
+                "consumer": row[3],
+                "granted_at": _iso_ts(row[4]),
+                "granted_by_principal_id": str(row[5]) if row[5] is not None else None,
+            }
+
+    def revoke_grant(self, principal_id, conversation_id):
+        pid, cid = scope_id(principal_id), scope_id(conversation_id)
+        with self.connect() as conn:
+            row = conn.execute(
+                "DELETE FROM conversation_grant WHERE principal_id=%s AND conversation_id=%s "
+                "RETURNING principal_id, conversation_id",
+                (pid, cid),
+            ).fetchone()
+            return {"principal_id": pid, "conversation_id": cid, "revoked": row is not None}
+
+    def list_principals(self):
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT principal_id, token_sha256, role, label, consumer, metadata, created_at, revoked_at "
+                "FROM conversation_principal ORDER BY created_at, principal_id"
+            ).fetchall()
+            return [self._principal_dict(row) for row in rows]
+
+    def list_grants(self, conversation_id=None, principal_id=None):
+        cid = scope_id(conversation_id) if conversation_id is not None else None
+        pid = scope_id(principal_id) if principal_id is not None else None
+        clauses = []
+        args = []
+        if cid is not None:
+            clauses.append("conversation_id=%s")
+            args.append(cid)
+        if pid is not None:
+            clauses.append("principal_id=%s")
+            args.append(pid)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT principal_id, conversation_id, permissions, consumer, granted_at, granted_by_principal_id "
+                "FROM conversation_grant" + where + " ORDER BY conversation_id, principal_id",
+                tuple(args),
+            ).fetchall()
+            return [
+                {
+                    "principal_id": str(r[0]),
+                    "conversation_id": str(r[1]),
+                    "permissions": sorted(r[2]),
+                    "consumer": r[3],
+                    "granted_at": _iso_ts(r[4]),
+                    "granted_by_principal_id": str(r[5]) if r[5] is not None else None,
+                }
+                for r in rows
+            ]
+
+    def create_conversation(self, owner_principal_id, label, idempotency_key, metadata=None):
+        owner_id = scope_id(owner_principal_id)
+        clean_label = _validate_label(label)
+        ikey = key(idempotency_key)
+        clean_meta = _validate_metadata(metadata)
+        req_digest = digest({"label": clean_label, "metadata": clean_meta})
+        with self.connect() as conn:
+            prow = conn.execute(
+                "SELECT role, revoked_at FROM conversation_principal WHERE principal_id=%s FOR UPDATE",
+                (owner_id,),
+            ).fetchone()
+            if not prow or prow[1] is not None or prow[0] not in ("producer", "admin"):
+                raise PermissionError("principal not authorized to create conversations")
+            existing = conn.execute(
+                "SELECT m.conversation_id, m.label, m.owner_principal_id, m.idempotency_key, "
+                "m.request_digest, m.metadata, m.created_at, g.permissions "
+                "FROM conversation_metadata m "
+                "LEFT JOIN conversation_grant g "
+                "ON g.conversation_id = m.conversation_id AND g.principal_id = m.owner_principal_id "
+                "WHERE m.owner_principal_id=%s AND m.idempotency_key=%s",
+                (owner_id, ikey),
+            ).fetchone()
+            if existing is not None:
+                if existing[4] != req_digest:
+                    raise ValueError("idempotency key reused with different parameters")
+                return {
+                    "conversation_id": str(existing[0]),
+                    "label": existing[1],
+                    "owner_principal_id": str(existing[2]),
+                    "idempotency_key": existing[3],
+                    "metadata": existing[5] if existing[5] is not None else {},
+                    "created_at": _iso_ts(existing[6]),
+                    "permissions": sorted(existing[7] or ()),
+                    "created": False,
+                }
+            cid = str(uuid4())
+            conn.execute("INSERT INTO conversation(id) VALUES (%s)", (cid,))
+            meta_row = conn.execute(
+                "INSERT INTO conversation_metadata(conversation_id, label, owner_principal_id, idempotency_key, request_digest, metadata) "
+                "VALUES (%s, %s, %s, %s, %s, %s::jsonb) RETURNING created_at",
+                (cid, clean_label, owner_id, ikey, req_digest, canonical(clean_meta)),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO conversation_grant(principal_id, conversation_id, permissions, granted_by_principal_id) "
+                "VALUES (%s, %s, %s, %s)",
+                (owner_id, cid, list(PRODUCER_DEFAULT_PERMISSIONS), owner_id),
+            )
+            return {
+                "conversation_id": cid,
+                "label": clean_label,
+                "owner_principal_id": owner_id,
+                "idempotency_key": ikey,
+                "metadata": clean_meta,
+                "created_at": _iso_ts(meta_row[0]),
+                "permissions": list(PRODUCER_DEFAULT_PERMISSIONS),
+                "created": True,
+            }
+
+    def list_conversations_for_principal(self, principal_id, legacy_conversation_ids=()):
+        items = {}
+        with self.connect() as conn:
+            if principal_id is not None:
+                pid = scope_id(principal_id)
+                rows = conn.execute(
+                    "SELECT g.conversation_id, m.label, m.owner_principal_id, m.metadata, m.created_at, "
+                    "COALESCE(c.revision, 0), g.permissions "
+                    "FROM conversation_grant g "
+                    "JOIN conversation_principal p ON p.principal_id = g.principal_id "
+                    "LEFT JOIN conversation_metadata m ON m.conversation_id = g.conversation_id "
+                    "LEFT JOIN conversation c ON c.id = g.conversation_id "
+                    "WHERE g.principal_id=%s AND p.revoked_at IS NULL AND 'read' = ANY(g.permissions)",
+                    (pid,),
+                ).fetchall()
+                for cid, label, owner_id, metadata, created_at, rev, perms in rows:
+                    key_cid = str(cid)
+                    items[key_cid] = {
+                        "conversation_id": key_cid,
+                        "label": label,
+                        "owner_principal_id": str(owner_id) if owner_id is not None else None,
+                        "metadata": metadata if metadata is not None else {},
+                        "created_at": _iso_ts(created_at),
+                        "revision": rev,
+                        "permissions": sorted(perms or ()),
+                        "source": "db",
+                    }
+            legacy_cids = [scope_id(c) for c in legacy_conversation_ids if scope_id(c) not in items]
+            if legacy_cids:
+                rows = conn.execute(
+                    "SELECT u.id, m.label, m.owner_principal_id, m.metadata, m.created_at, COALESCE(c.revision, 0) "
+                    "FROM unnest(%s::uuid[]) AS u(id) "
+                    "LEFT JOIN conversation_metadata m ON m.conversation_id = u.id "
+                    "LEFT JOIN conversation c ON c.id = u.id",
+                    (legacy_cids,),
+                ).fetchall()
+                for cid, label, owner_id, metadata, created_at, rev in rows:
+                    key_cid = str(cid)
+                    items[key_cid] = {
+                        "conversation_id": key_cid,
+                        "label": label,
+                        "owner_principal_id": str(owner_id) if owner_id is not None else None,
+                        "metadata": metadata if metadata is not None else {},
+                        "created_at": _iso_ts(created_at),
+                        "revision": rev,
+                        "permissions": ["read"],
+                        "source": "legacy",
+                    }
+        return [items[k] for k in sorted(items)]
 
     def history(self, conversation_id, message_id):
         cid, mid = scope_id(conversation_id), scope_id(message_id)
