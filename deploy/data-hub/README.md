@@ -106,3 +106,15 @@ pip install -e ".[producer,cuda]"
   - `--text-only`: Skip OCR/STT media processing entirely (cannot be combined with `--ocr` or `--stt-model-dir`).
   - `--clean-media`: Remove temporary staged copies (`work_dir/source/media` and `work_dir/stage`) only after commit, extraction, and verified delta generation complete (`status == "completed"`). Originals and text-only receipts/deltas remain intact; failed/incomplete runs preserve staged media for `--resume`.
   - `--dry-run`: Parse and reconcile locally, reporting planned action (`create` vs `update`), resolved `date_order`, system-event normalizations, and media counts with zero remote writes and zero deletions.
+
+## Shared Skill & End-to-End Acceptance Checklist (WAT #9 Phase 4)
+
+The portable thin agent skill lives at [`skills/wat-sync/SKILL.md`](../../skills/wat-sync/SKILL.md) (covering both Windows producer mode and Hermes read-only consumer mode without duplicating CLI logic).
+
+All five WAT #9 minimum acceptance gates are verified end-to-end against strictly synthetic data (both in-memory and real PostgreSQL + live HTTP) in [`tests/data_hub/test_wat_sync_e2e_acceptance.py`](../../tests/data_hub/test_wat_sync_e2e_acceptance.py):
+
+1. **Zero-redeploy onboarding:** `wat-sync update --name ... --create` provisions a new conversation and auto-grants producer scopes with empty `MAS_DATA_HUB_GRANTS_JSON`.
+2. **Zero-duplicate repeat import:** Re-running `wat-sync update` on the same export replays the original receipt idempotently (`import_id` and `current_revision` unchanged, zero duplicate `new` events).
+3. **Isolation & least privilege:** Unrelated producers receive HTTP 403; consumers are denied conversation creation and producer writes, and read verified deltas only after an explicit admin grant.
+4. **Date-format & system-event hardening:** Both MDY (2-digit year) and DMY (4-digit year) exports plus bounded system-event timestamp inversions preserve original ordinals and OCR/audio attachment SHA-256 hashes, report normalizations in receipts/summaries, and reuse persisted `date_order` on ambiguous deltas.
+5. **Safe cleanup:** `--clean-media` removes temporary staged media after verified completion while leaving original export archives and text-only receipts/deltas untouched.

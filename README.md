@@ -4,12 +4,14 @@
 
 WAT is the local WhatsApp producer (`wat-sync`); Micélio Data Hub is the reusable managed PostgreSQL platform, and Conversation Sync its first domain interface. The existing standalone `whatsapp-transcribe` CLI remains unchanged and supported. The deployed synthetic pilot at commit `9fa71b58594eb5109bb68f6f3f8e85877c8c1f82` passed Windows incremental sync, recovery and both consumer tests and remains untouched until candidate verification completes. No live business ingestion approved. Original media, documents, and export archives remain strictly local and never reach VPS or database, including logs, cache, or encoded originals. Local processing only; no paid fallback.
 
-- Canonical docs: [Micélio Data Hub contract](https://github.com/jjroth89/micelio-ai-stack/tree/084759375c1b415ff23e6ca94f5804fd1be78b7f/docs/data-hub), [MAS #7](https://github.com/jjroth89/micelio-ai-stack/issues/7), [WAT #5](https://github.com/jjroth89/whatsapp-audio-transcriber/issues/5), and [deploy/data-hub/README.md](deploy/data-hub/README.md).
-- Canonical client env vars (protected store/env only, never CLI args): `MAS_DATA_HUB_URL`, `MAS_DATA_HUB_TOKEN`, optional paired `MAS_DATA_HUB_CF_ACCESS_CLIENT_ID` / `MAS_DATA_HUB_CF_ACCESS_CLIENT_SECRET`.
-- Tested candidate `wat-sync` commands:
+- Canonical docs: [Micélio Data Hub contract](https://github.com/jjroth89/micelio-ai-stack/tree/084759375c1b415ff23e6ca94f5804fd1be78b7f/docs/data-hub), [MAS #7](https://github.com/jjroth89/micelio-ai-stack/issues/7), [WAT #5](https://github.com/jjroth89/whatsapp-audio-transcriber/issues/5), [WAT #9](https://github.com/jjroth89/whatsapp-audio-transcriber/issues/9), [deploy/data-hub/README.md](deploy/data-hub/README.md), and the portable thin skill [skills/wat-sync/SKILL.md](skills/wat-sync/SKILL.md).
+- Install profiles: minimal read-only consumer (`pip install --no-deps -e .`); persistent Windows producer with local OCR/PDF (`pip install -e ".[producer]"` or `".[producer,cuda]"`).
+- Canonical credentials (never CLI args or reports): native Windows DPAPI store via `wat-sync auth store` (`%LOCALAPPDATA%\wat-sync\credentials.dpapi`) or protected env vars `MAS_DATA_HUB_URL`, `MAS_DATA_HUB_TOKEN`, optional paired `MAS_DATA_HUB_CF_ACCESS_CLIENT_ID` / `MAS_DATA_HUB_CF_ACCESS_CLIENT_SECRET`.
+- Tested `wat-sync` commands:
+  - `wat-sync conversations list` / `wat-sync conversations create --name LABEL`
   - `wat-sync head --conversation UUID [--json]`
-  - `wat-sync update --conversation UUID --source EXPORT_ZIP_OR_DIR --work-dir WORK_DIR [--base REV] [--ocr] [--stt-model-dir MODEL_DIR] [--skip-delta]`
-  - `wat-sync update --conversation UUID [--source EXPORT_ZIP_OR_DIR] --work-dir WORK_DIR --resume` (retries the retained proposal without overwriting mismatched state)
+  - `wat-sync update --name LABEL [--create] --source EXPORT_ZIP_OR_DIR --work-dir WORK_DIR [--dry-run] [--text-only | --ocr --stt-model-dir MODEL_DIR] [--clean-media] [--date-order {dmy,mdy}]`
+  - `wat-sync update --name LABEL --work-dir WORK_DIR --resume` (retries the retained proposal without overwriting mismatched state)
   - Low-level subcommands preserved: `wat-sync prepare`, `wat-sync submit`, `wat-sync extract`, `wat-sync fetch`, `wat-sync fetch-pages` (all deltas verify digests and keep `acknowledged: false`).
 
 # WhatsApp Audio Transcriber
