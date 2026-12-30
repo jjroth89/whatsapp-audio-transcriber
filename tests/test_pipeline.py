@@ -553,5 +553,27 @@ Orçamento Final.pdf (arquivo anexado)
             self.assertTrue(wav_path.is_file())
             self.assertGreater(wav_path.stat().st_size, 44)
 
+    def test_cli_date_order_flag_for_ambiguous_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / "ambiguous.zip"
+            with zipfile.ZipFile(source, "w") as zf:
+                zf.writestr("_chat.txt", "03/04/26, 10:00 - Alice: Synthetic note")
+            with patch.object(sys, "argv", [
+                "whatsapp-transcribe", str(source), "--output", str(work / "out_fail"), "--quiet"
+            ]):
+                with self.assertRaisesRegex(ValueError, "--date-order"):
+                    main()
+
+            out_ok = work / "out_ok"
+            with patch.object(sys, "argv", [
+                "whatsapp-transcribe", str(source), "--output", str(out_ok),
+                "--date-order", "mdy", "--quiet"
+            ]):
+                main()
+            payload = json.loads((out_ok / "enriched_chat.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["messages"][0]["date_iso"], "2026-03-04")
+            self.assertEqual(payload["execution"]["date_order"], "mdy")
+
 if __name__ == "__main__":
     unittest.main()

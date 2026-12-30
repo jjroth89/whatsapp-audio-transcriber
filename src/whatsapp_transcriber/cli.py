@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Set, Tuple
 
 from . import __version__
-from .parser import parse_chat_log, extract_chat_title
+from .parser import detect_date_order, parse_chat_log, extract_chat_title
 from .matcher import match_audios_and_catalog_media
 from .vocab import harvest_vocabulary_from_chat
 from .formatter import generate_enriched_outputs
@@ -238,6 +238,12 @@ def main():
     core_grp.add_argument("--from-enriched", type=Path, help="Regenerate ai_chat.md from enriched_chat.json without STT/OCR.")
     core_grp.add_argument("-o", "--output", type=Path, default=None, help="Output destination folder.")
     core_grp.add_argument("-l", "--language", default="pt", help="Spoken language code (default: pt).")
+    core_grp.add_argument(
+        "--date-order",
+        choices=["dmy", "mdy"],
+        default=None,
+        help="Explicit date order ('dmy' or 'mdy') for ambiguous chat exports.",
+    )
 
     media_grp = parser.add_argument_group("Media & Packaging")
     media_grp.add_argument(
@@ -339,7 +345,12 @@ def main():
         chat_text = source_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     else:
         chat_text = chat_file.read_text(encoding="utf-8", errors="replace")
-    messages = parse_chat_log(chat_text, known_filenames=available_in_source)
+    resolved_date_order = detect_date_order(chat_text, date_order=args.date_order)
+    messages = parse_chat_log(
+        chat_text,
+        known_filenames=available_in_source,
+        date_order=resolved_date_order,
+    )
     if not args.quiet:
         print(f"[PARSER] Parsed {len(messages)} messages.")
 
@@ -474,6 +485,7 @@ def main():
         "media_mode": media_mode,
         "transcribe_videos": args.transcribe_videos,
         "ocr": args.ocr,
+        "date_order": resolved_date_order,
         "raw_av_purged_after_transcription": purged_av,
         "audios_count": sum(1 for m in audio_matches if m.media_kind == "audio"),
         "videos_transcribed_count": sum(1 for m in audio_matches if m.media_kind == "video"),

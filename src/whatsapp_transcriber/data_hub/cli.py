@@ -23,7 +23,12 @@ from whatsapp_transcriber.data_hub.archive_extract import (
     stage_local_source,
     validate_member_path,
 )
-from whatsapp_transcriber.data_hub.client import Client, prepare, write_once
+from whatsapp_transcriber.data_hub.client import (
+    Client,
+    prepare,
+    prepare_with_metadata,
+    write_once,
+)
 from whatsapp_transcriber.data_hub.delta_artifact import (
     render_markdown,
     validate_delta,
@@ -50,7 +55,60 @@ DEFAULT_JOB_OPTIONS = {
     "delta_base": None,
     "skip_delta": False,
     "page_size": 1000,
+    "date_order": None,
 }
+
+
+def _resolve_conversation_state_path(
+    cid: str,
+    *,
+    state_dir: Path | None = None,
+    work_dir: Path | None = None,
+) -> Path | None:
+    if state_dir is not None:
+        base = Path(state_dir)
+    elif os.environ.get("WAT_SYNC_STATE_DIR"):
+        base = Path(os.environ["WAT_SYNC_STATE_DIR"])
+    elif work_dir is not None:
+        base = work_dir.resolve().parent / ".wat-sync-conversations"
+    else:
+        return None
+    if os.path.lexists(base) and is_symlink_or_reparse(base):
+        raise ValueError("conversation state directory symlink or reparse point not permitted")
+    target = base / f"{cid}.json"
+    if os.path.lexists(target) and is_symlink_or_reparse(target):
+        raise ValueError("conversation state file symlink or reparse point not permitted")
+    return target
+
+
+def _load_conversation_date_order(state_file: Path | None, cid: str) -> str | None:
+    if state_file is None or not state_file.is_file():
+        return None
+    if is_symlink_or_reparse(state_file):
+        raise ValueError("conversation state file symlink or reparse point not permitted")
+    data = json.loads(state_file.read_text(encoding="utf-8"))
+    if type(data) is not dict or data.get("conversation_id") != cid:
+        raise ValueError("invalid conversation sync settings file")
+    order = data.get("date_order")
+    if order is not None and order not in ("dmy", "mdy"):
+        raise ValueError("invalid saved date_order in conversation sync settings")
+    return order
+
+
+def _save_conversation_date_order(
+    state_file: Path | None, cid: str, date_order: str | None
+) -> None:
+    if state_file is None or date_order not in ("dmy", "mdy"):
+        return
+    if os.path.lexists(state_file.parent) and is_symlink_or_reparse(state_file.parent):
+        raise ValueError("conversation state directory symlink or reparse point not permitted")
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(state_file) and is_symlink_or_reparse(state_file):
+        raise ValueError("conversation state file symlink or reparse point not permitted")
+    _write_atomic(
+        state_file,
+        canonical({"conversation_id": cid, "date_order": date_order}),
+    )
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -128,6 +186,7 @@ def _resolve_job_options(args: argparse.Namespace) -> tuple[dict, str]:
             if getattr(args, "page_size", None) is not None
             else DEFAULT_JOB_OPTIONS["page_size"]
         ),
+        "date_order": getattr(args, "date_order", None),
     }
     if job["page_size"] < 1:
         raise ValueError("invalid page size")
@@ -139,7 +198,7 @@ def _reconstruct_and_validate_job(args: argparse.Namespace, state: dict, prompt_
     if type(saved) is not dict or set(saved) != set(DEFAULT_JOB_OPTIONS):
         raise ValueError("invalid saved job configuration")
 
-    for field in ("device", "compute_type", "batch_size", "beam_size", "language", "retry_tag", "delta_base", "page_size"):
+    for field in ("device", "compute_type", "batch_size", "beam_size", "language", "retry_tag", "delta_base", "page_size", "date_order"):
         explicit = getattr(args, field, None)
         if explicit is not None and explicit != saved[field]:
             raise ValueError("explicit resume option conflicts with saved job configuration")
@@ -262,6 +321,7 @@ def _build_summary(
         "conflict_count": len(receipt["conflict_ids"]),
         "pending_path": str(pending_path),
         "receipt_path": str(receipt_path),
+        "reconciliation": state.get("reconciliation"),
         "extraction": state.get("extraction_counts"),
         "delta": delta_info,
         "acknowledged": False,
@@ -328,7 +388,24 @@ def run_update(
         head_before = client.head(cid)
         if args.base is not None and args.base != head_before:
             raise ValueError("explicit --base does not match remote head")
-        pending = prepare(cid, head_before, staged.chat_path, staged.media_dir)
+        conv_state_path = _resolve_conversation_state_path(
+            cid, state_dir=getattr(args, "state_dir", None), work_dir=work_dir
+        )
+        saved_date_order = _load_conversation_date_order(conv_state_path, cid)
+        effective_date_order = (
+            job["date_order"] if job["date_order"] is not None else saved_date_order
+        )
+        pending, reconciliation = prepare_with_metadata(
+            cid,
+            head_before,
+            staged.chat_path,
+            staged.media_dir,
+            date_order=effective_date_order,
+        )
+        resolved_date_order = reconciliation["date_order"]
+        if resolved_date_order is not None:
+            job = {**job, "date_order": resolved_date_order}
+            _save_conversation_date_order(conv_state_path, cid, resolved_date_order)
         expected_import_id = digest(
             {
                 "conversation_id": cid,
@@ -348,6 +425,7 @@ def run_update(
             "chat_filename": staged.chat_path.name,
             "media_file_count": max(0, staged.file_count - 1),
             "job": job,
+            "reconciliation": reconciliation,
             "extraction_counts": None,
             "pinned_delta_base": None,
             "pinned_delta_target": None,
@@ -407,13 +485,28 @@ def run_update(
         staged_media_dir = (source_resolved / "media").resolve(strict=True)
         if not staged_media_dir.is_dir() or staged_media_dir.parent != source_resolved:
             raise ValueError("staged media directory missing or unsafe")
-        if prepare(cid, op["base"], staged_chat, staged_media_dir)["operation"] != op:
+        if (
+            prepare(
+                cid,
+                op["base"],
+                staged_chat,
+                staged_media_dir,
+                date_order=job["date_order"],
+            )["operation"]
+            != op
+        ):
             raise ValueError("staged source observations or attachment hashes do not match pending proposal")
 
         if args.source is not None:
             with tempfile.TemporaryDirectory(prefix="wat-sync-verify-") as tmp:
                 check = stage_local_source(args.source, Path(tmp) / "src")
-                rechecked = prepare(cid, op["base"], check.chat_path, check.media_dir)
+                rechecked = prepare(
+                    cid,
+                    op["base"],
+                    check.chat_path,
+                    check.media_dir,
+                    date_order=job["date_order"],
+                )
                 if rechecked["operation"] != op:
                     raise ValueError(
                         "supplied --source observations or attachments differ from pending sync state"
@@ -443,7 +536,12 @@ def run_update(
             raise ValueError("stored commit receipt mismatches pending proposal")
     else:
         receipt = client.submit(pending)
-        write_once(receipt_path, canonical(receipt))
+        stored_receipt = (
+            {**receipt, "reconciliation": state["reconciliation"]}
+            if state.get("reconciliation") is not None
+            else receipt
+        )
+        write_once(receipt_path, canonical(stored_receipt))
 
     if state.get("status") in ("prepared", "staging"):
         state = {
@@ -578,6 +676,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chat", type=Path, required=True)
     p.add_argument("--media-dir", type=Path)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--date-order", choices=("dmy", "mdy"), default=None)
+    p.add_argument("--state-dir", type=Path, default=None)
 
     p = sub.add_parser("submit", help="Submit a prepared pending proposal.")
     p.add_argument("--pending", type=Path, required=True)
@@ -615,6 +715,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", action="store_true")
     p.add_argument("--page-size", type=int, default=None)
     p.add_argument("--skip-delta", action="store_true", default=None)
+    p.add_argument("--date-order", choices=("dmy", "mdy"), default=None)
+    p.add_argument("--state-dir", type=Path, default=None)
     _add_extract_flags(p, for_update=True)
 
     return parser
@@ -625,9 +727,32 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            pending = prepare(args.conversation, args.base, args.chat, args.media_dir)
+            cid = str(UUID(args.conversation))
+            conv_state_path = _resolve_conversation_state_path(
+                cid, state_dir=args.state_dir
+            )
+            saved_date_order = _load_conversation_date_order(conv_state_path, cid)
+            effective_date_order = (
+                args.date_order if args.date_order is not None else saved_date_order
+            )
+            pending, reconciliation = prepare_with_metadata(
+                args.conversation,
+                args.base,
+                args.chat,
+                args.media_dir,
+                date_order=effective_date_order,
+            )
+            _save_conversation_date_order(
+                conv_state_path, cid, reconciliation["date_order"]
+            )
             write_once(args.out, canonical(pending))
-            print("Prepared text-only proposal; not committed.")
+            norm_count = len(reconciliation["system_event_normalizations"])
+            if norm_count:
+                print(
+                    f"Prepared text-only proposal ({norm_count} bounded system-event timestamp inversion(s) normalized); not committed."
+                )
+            else:
+                print("Prepared text-only proposal; not committed.")
             return
 
         if args.command == "extract" and not args.stt_model_dir and not args.ocr:

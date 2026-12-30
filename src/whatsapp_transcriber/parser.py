@@ -146,40 +146,193 @@ def extract_chat_title(source_name: str) -> str:
         return m.group(1).strip()
     return clean_stem
 
-def _parse_date(date_str: str) -> str:
-    """Normalize date strings to ISO YYYY-MM-DD."""
-    delimiters = ["/", "-", "."]
-    delim = "/"
-    for d in delimiters:
-        if d in date_str:
-            delim = d
-            break
-    parts = date_str.split(delim)
-    if len(parts) == 3:
-        p1, p2, p3 = parts[0].strip(), parts[1].strip(), parts[2].strip()
-        if len(p1) == 4:
-            return f"{p1}-{int(p2):02d}-{int(p3):02d}"
-        year = p3
-        if len(year) == 2:
-            year = "20" + year
-        return f"{year}-{int(p2):02d}-{int(p1):02d}"
-    return date_str
+VALID_DATE_ORDERS = ("dmy", "mdy")
 
-def parse_chat_log(text: str, known_filenames: Optional[set[str]] = None) -> List[ChatMessage]:
+SYSTEM_EVENT_PATTERNS = (
+    # English WhatsApp system events
+    re.compile(r"\badded\b", re.IGNORECASE),
+    re.compile(r"\bremoved\b", re.IGNORECASE),
+    re.compile(r"\bleft\.?$", re.IGNORECASE),
+    re.compile(r"\bjoined using\b", re.IGNORECASE),
+    re.compile(r"\bjoined from the community\b", re.IGNORECASE),
+    re.compile(r"\bcreated (?:group|this group)\b", re.IGNORECASE),
+    re.compile(r"\bchanged (?:the subject|the group name|this group's icon|the group description|this group's settings)\b", re.IGNORECASE),
+    re.compile(r"\bis now an admin\b|\byou're now an admin\b", re.IGNORECASE),
+    re.compile(r"\bmessages and calls are end-to-end encrypted\b", re.IGNORECASE),
+    re.compile(r"\bsecurity code changed\b", re.IGNORECASE),
+    re.compile(r"\b(?:turned on|turned off) disappearing messages\b|\bupdated the message timer\b", re.IGNORECASE),
+    re.compile(r"\bpinned a message\b", re.IGNORECASE),
+    # Portuguese WhatsApp system events
+    re.compile(r"\badicionou\b", re.IGNORECASE),
+    re.compile(r"\bremoveu\b", re.IGNORECASE),
+    re.compile(r"\bsaiu\.?$", re.IGNORECASE),
+    re.compile(r"\bentrou (?:usando o link|pelo link|na comunidade)\b", re.IGNORECASE),
+    re.compile(r"\bcriou (?:o grupo|este grupo)\b", re.IGNORECASE),
+    re.compile(r"\b(?:alterou|mudou) (?:o nome do grupo|a imagem deste grupo|a descrição do grupo|as configurações do grupo)\b", re.IGNORECASE),
+    re.compile(r"\bagora é admin\b", re.IGNORECASE),
+    re.compile(r"\bas mensagens e ligações são protegidas com a criptografia de ponta a ponta\b", re.IGNORECASE),
+    re.compile(r"\bcódigo de segurança .* mudou\b", re.IGNORECASE),
+    re.compile(r"\b(?:ativou|desativou) as mensagens temporárias\b", re.IGNORECASE),
+    re.compile(r"\bfixou uma mensagem\b", re.IGNORECASE),
+)
+
+
+def is_recognized_system_event(content: str) -> bool:
+    """Return True if a system-message body matches a known WhatsApp system event."""
+    clean = content.strip().strip("\u200e\u200f\ufeff").strip()
+    if not clean:
+        return False
+    return any(pattern.search(clean) for pattern in SYSTEM_EVENT_PATTERNS)
+
+
+def _split_date_parts(date_str: str) -> tuple[str, str, str]:
+    for d in ("/", "-", "."):
+        if d in date_str:
+            parts = date_str.split(d)
+            if len(parts) == 3:
+                return parts[0].strip(), parts[1].strip(), parts[2].strip()
+            break
+    raise ValueError(f"Invalid date format: {date_str!r}")
+
+
+def _normalize_date_order(date_order: Optional[str]) -> Optional[str]:
+    if date_order is None:
+        return None
+    normalized = date_order.strip().lower()
+    if normalized not in VALID_DATE_ORDERS:
+        raise ValueError(f"Invalid date_order {date_order!r}; expected 'dmy' or 'mdy'")
+    return normalized
+
+
+def _match_header_line(clean_line: str):
+    match = ANDROID_PATTERN.match(clean_line) or IOS_PATTERN.match(clean_line)
+    if match:
+        date_raw, time_raw, remainder = match.groups()
+        return date_raw, time_raw, remainder, None
+    md_match = MD_PATTERN.match(clean_line)
+    if md_match:
+        date_raw, time_raw, sender, content = md_match.groups()
+        return date_raw, time_raw, f"{sender}: {content}", (sender, content)
+    return None
+
+
+def detect_date_order(text: str, *, date_order: Optional[str] = None) -> Optional[str]:
+    """Inspect an entire chat export to determine 'dmy' or 'mdy' date order.
+
+    - Unambiguous DMY evidence: first field > 12 (e.g. 15/12/26).
+    - Unambiguous MDY evidence: second field > 12 (e.g. 12/15/26).
+    - Contradictory evidence (both first > 12 and second > 12, or conflict with
+      explicit date_order): raises ValueError.
+    - Exclusively ambiguous dates (both fields <= 12 with at least one date
+      having first != second): requires explicit/saved date_order, else raises
+      ValueError.
+    - Symmetric dates (first == second <= 12, e.g. 01/01/2026) and ISO
+      YYYY-MM-DD dates yield the same calendar date under both DMY and MDY, so
+      they succeed without forcing an arbitrary order (returning None unless
+      explicitly provided).
+    """
+    explicit = _normalize_date_order(date_order)
+    has_dmy = False
+    has_mdy = False
+    has_ambiguous = False
+    raw_dates: list[str] = []
+
+    for line in text.splitlines():
+        clean_line = line.strip("\u200e\u200f\ufeff")
+        header = _match_header_line(clean_line)
+        if not header:
+            continue
+        date_raw = header[0]
+        raw_dates.append(date_raw)
+        p1_s, p2_s, p3_s = _split_date_parts(date_raw)
+        if len(p1_s) == 4:
+            datetime(int(p1_s), int(p2_s), int(p3_s))
+            continue
+        first, second = int(p1_s), int(p2_s)
+        if first < 1 or second < 1 or first > 31 or second > 31:
+            raise ValueError(f"Out-of-range date values in export: {date_raw!r}")
+        if first > 12 and second > 12:
+            raise ValueError(
+                f"Contradictory/invalid date in export (both fields > 12): {date_raw!r}"
+            )
+        if first > 12:
+            has_dmy = True
+        elif second > 12:
+            has_mdy = True
+        elif first != second:
+            has_ambiguous = True
+
+    if has_dmy and has_mdy:
+        raise ValueError(
+            "Contradictory date format evidence in chat export: found both DMY "
+            "(first field > 12) and MDY (second field > 12) dates."
+        )
+
+    inferred = "dmy" if has_dmy else ("mdy" if has_mdy else None)
+
+    if explicit is not None:
+        if inferred is not None and inferred != explicit:
+            raise ValueError(
+                f"Explicit date order '{explicit}' contradicts export date evidence ('{inferred}')."
+            )
+        resolved = explicit
+    elif inferred is not None:
+        resolved = inferred
+    elif has_ambiguous:
+        raise ValueError(
+            "Ambiguous date format in chat export: all dates have both fields <= 12. "
+            "Pass --date-order {dmy,mdy} or use a previously confirmed conversation date order."
+        )
+    else:
+        resolved = None
+
+    # Validate every date produces a real calendar date under the resolved order.
+    for date_raw in raw_dates:
+        _parse_date(date_raw, date_order=resolved)
+
+    return resolved
+
+
+def _parse_date(date_str: str, *, date_order: Optional[str] = None) -> str:
+    """Normalize date strings to ISO YYYY-MM-DD using the resolved date order."""
+    p1, p2, p3 = _split_date_parts(date_str)
+    if len(p1) == 4:
+        year, month, day = int(p1), int(p2), int(p3)
+    else:
+        year = int(("20" + p3) if len(p3) == 2 else p3)
+        if date_order == "mdy":
+            month, day = int(p1), int(p2)
+        else:
+            day, month = int(p1), int(p2)
+    datetime(year, month, day)
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def parse_chat_log(
+    text: str,
+    known_filenames: Optional[set[str]] = None,
+    *,
+    date_order: Optional[str] = None,
+) -> List[ChatMessage]:
     """Parse WhatsApp conversation log into a structured list of ChatMessages."""
+    resolved_date_order = detect_date_order(text, date_order=date_order)
     lines = text.splitlines()
     messages: List[ChatMessage] = []
     current_msg: Optional[ChatMessage] = None
 
     for idx, line in enumerate(lines, 1):
         clean_line = line.strip("\u200e\u200f\ufeff")  # Strip unicode direction marks
-        match = ANDROID_PATTERN.match(clean_line) or IOS_PATTERN.match(clean_line) or MD_PATTERN.match(clean_line)
+        header = _match_header_line(clean_line)
 
-        if match:
-            date_raw, time_raw, remainder = match.groups()
-            date_iso = _parse_date(date_raw)
+        if header:
+            date_raw, time_raw, remainder, md_parts = header
+            date_iso = _parse_date(date_raw, date_order=resolved_date_order)
 
-            if ": " in remainder:
+            if md_parts is not None:
+                sender = md_parts[0].strip()
+                content = md_parts[1].strip()
+                is_system = False
+            elif ": " in remainder:
                 sender_part, content_part = remainder.split(": ", 1)
                 sender = sender_part.strip()
                 content = content_part.strip()

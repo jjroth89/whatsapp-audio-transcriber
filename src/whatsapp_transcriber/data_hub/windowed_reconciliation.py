@@ -4,15 +4,20 @@ Minute buckets bound alignment work without dropping historical records.
 Matches are candidate observations, not authoritative message identities.
 Only source text, metadata and locally computed attachment hashes enter here.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from collections import defaultdict
 import re
 
-from whatsapp_transcriber.parser import parse_chat_log
+from whatsapp_transcriber.parser import (
+    detect_date_order,
+    is_recognized_system_event,
+    parse_chat_log,
+)
 from whatsapp_transcriber.data_hub.reconciliation import propose
 
 MAX_WINDOW = 1000
+MAX_SYSTEM_EVENT_INVERSION_SECONDS = 30 * 60
 PARSER_PROJECTION = "wat-parser-1.4.0/windowed-r1"
 
 
@@ -62,24 +67,74 @@ def _timestamp(message):
     return value.isoformat(sep=" ", timespec="seconds"), precision
 
 
+def _is_inverted(left, right):
+    return left.minute > right.minute or (
+        left.precision == right.precision == "second" and left.timestamp > right.timestamp
+    )
+
+
 def _validate_order(rows):
     for left, right in zip(rows, rows[1:]):
-        if left.minute > right.minute or (
-            left.precision == right.precision == "second" and left.timestamp > right.timestamp
-        ):
+        if _is_inverted(left, right):
             raise ValueError("source order is not chronological; manual reconciliation required")
 
 
-def parse_observations(text, attachment_hashes=None):
-    """Project parsed messages; hashes keyed by one-based occurrence ordinal.
+def _normalize_bounded_system_inversions(rows, max_inversion_seconds=MAX_SYSTEM_EVENT_INVERSION_SECONDS):
+    """Accommodate bounded timestamp inversions on recognized WhatsApp system events.
 
-    Existing parser normalizations remain; this does not prove raw text fidelity.
-    No path/file reads, binary retention, or automatic inference.
+    Preserves original ordinals, source_line numbers, raw_timestamp values, and
+    already-associated attachment SHA-256 hashes. Genuine user-message inversions,
+    unrecognized system text, and out-of-window anomalies remain untouched so
+    _validate_order rejects them cleanly.
+    """
+    if type(max_inversion_seconds) is not int or max_inversion_seconds < 0:
+        raise ValueError("invalid max system event inversion window")
+    normalized = list(rows)
+    applied = []
+    for idx in range(len(normalized) - 2, -1, -1):
+        left = normalized[idx]
+        right = normalized[idx + 1]
+        if not _is_inverted(left, right):
+            continue
+        if not (left.is_system and is_recognized_system_event(left.content)):
+            continue
+        left_dt = datetime.strptime(left.timestamp, "%Y-%m-%d %H:%M:%S")
+        right_dt = datetime.strptime(right.timestamp, "%Y-%m-%d %H:%M:%S")
+        delta_seconds = int((left_dt - right_dt).total_seconds())
+        if not (0 < delta_seconds <= max_inversion_seconds):
+            continue
+        clamped = (right.minute + ":00") if left.precision == "minute" else right.timestamp
+        normalized[idx] = replace(left, timestamp=clamped)
+        applied.append({
+            "ordinal": left.ordinal,
+            "source_line": left.source_line,
+            "raw_timestamp": left.raw_timestamp,
+            "original_timestamp": left.timestamp,
+            "normalized_timestamp": clamped,
+            "delta_seconds": delta_seconds,
+            "reason": "bounded_system_event_inversion",
+        })
+    applied.reverse()
+    return normalized, applied
+
+
+def parse_observations_with_metadata(
+    text,
+    attachment_hashes=None,
+    *,
+    date_order=None,
+    max_system_event_inversion_seconds=MAX_SYSTEM_EVENT_INVERSION_SECONDS,
+):
+    """Project parsed messages and return (observations, reconciliation_metadata).
+
+    Attachment hashes (keyed by original 1-based ordinal) are associated BEFORE
+    any bounded system-event timestamp normalization.
     """
     if not isinstance(text, str):
         raise TypeError("expected parsed-source text, never binary")
     hashes = dict(attachment_hashes or {})
-    messages = parse_chat_log(text)
+    resolved_date_order = detect_date_order(text, date_order=date_order)
+    messages = parse_chat_log(text, date_order=resolved_date_order)
     if text.strip() and not messages:
         raise ValueError("no parseable messages")
     if messages and any(line.strip() for line in text.splitlines()[:messages[0].line_number-1]):
@@ -99,7 +154,35 @@ def parse_observations(text, attachment_hashes=None):
             m.attachment_evidence, m.attachment_type, digest.lower() if digest else None))
     if hashes:
         raise ValueError("attachment hash refers to nonexistent occurrence")
+    rows, normalizations = _normalize_bounded_system_inversions(
+        rows, max_inversion_seconds=max_system_event_inversion_seconds
+    )
     _validate_order(rows)
+    metadata = {
+        "date_order": resolved_date_order,
+        "system_event_normalizations": normalizations,
+    }
+    return rows, metadata
+
+
+def parse_observations(
+    text,
+    attachment_hashes=None,
+    *,
+    date_order=None,
+    max_system_event_inversion_seconds=MAX_SYSTEM_EVENT_INVERSION_SECONDS,
+):
+    """Project parsed messages; hashes keyed by one-based occurrence ordinal.
+
+    Existing parser normalizations remain; this does not prove raw text fidelity.
+    No path/file reads, binary retention, or automatic inference.
+    """
+    rows, _ = parse_observations_with_metadata(
+        text,
+        attachment_hashes=attachment_hashes,
+        date_order=date_order,
+        max_system_event_inversion_seconds=max_system_event_inversion_seconds,
+    )
     return rows
 
 

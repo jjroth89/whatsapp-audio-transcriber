@@ -36,6 +36,7 @@ from whatsapp_transcriber.data_hub.postgres_journal import (
 from whatsapp_transcriber.data_hub.windowed_reconciliation import (
     PARSER_PROJECTION,
     parse_observations,
+    parse_observations_with_metadata,
 )
 
 MAX_RESPONSE = 64 * 1024 * 1024
@@ -54,12 +55,14 @@ def sha256_file(path: Path | str) -> str:
     return h.hexdigest()
 
 
-def prepare(
+def prepare_with_metadata(
     conversation_id: str,
     base: int,
     chat: Path | str,
     media_dir: Path | str | None,
-) -> dict:
+    *,
+    date_order: str | None = None,
+) -> tuple[dict, dict]:
     cid = str(UUID(conversation_id))
     chat = Path(chat)
     if chat.stat().st_size > MAX_BODY:
@@ -69,7 +72,7 @@ def prepare(
         raise ValueError("source exceeds bounded sync limit")
     # Strict decoding avoids silently replacing undecodable source bytes.
     text = raw.decode("utf-8-sig")
-    parsed = parse_observations(text)
+    parsed, _ = parse_observations_with_metadata(text, date_order=date_order)
     hashes = {}
     if media_dir is not None:
         root = Path(media_dir).resolve(strict=True)
@@ -94,7 +97,10 @@ def prepare(
                 if path.resolve().parent != root:
                     raise ValueError("attachment outside media root")
                 hashes[row.ordinal] = sha256_file(path)
-    rows = [asdict(row) for row in parse_observations(text, hashes)]
+    obs_rows, metadata = parse_observations_with_metadata(
+        text, hashes, date_order=date_order
+    )
+    rows = [asdict(row) for row in obs_rows]
     body = {
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "projection": PARSER_PROJECTION,
@@ -104,7 +110,21 @@ def prepare(
         {"kind": "import", "base": base, "request_key": digest(body), **body}
     )
     op.pop("kind")
-    return {"conversation_id": cid, "operation": op}
+    return {"conversation_id": cid, "operation": op}, metadata
+
+
+def prepare(
+    conversation_id: str,
+    base: int,
+    chat: Path | str,
+    media_dir: Path | str | None,
+    *,
+    date_order: str | None = None,
+) -> dict:
+    pending, _ = prepare_with_metadata(
+        conversation_id, base, chat, media_dir, date_order=date_order
+    )
+    return pending
 
 
 def write_once(path: Path | str, text: str) -> None:
