@@ -57,7 +57,7 @@ class MaterializedTests(PostgresFixture):
             return got
         for i in range(1700):
             stamp=(datetime(2026,1,1)+timedelta(minutes=i)).strftime("%d/%m/%Y, %H:%M")
-            op=proposal(stamp+" - Ana: A.opus (arquivo anexado)",rev,"import-"+str(i))
+            op=proposal(stamp+" - Ana: A.opus (arquivo anexado)",rev,"import-"+str(i),date_order="dmy")
             op["observations"][0]["attachment_sha256"]=H
             imported=both(op)
             enriched=both({"kind":"enrich","request_key":"extract-"+str(i),"base":rev+1,
@@ -106,7 +106,7 @@ class MaterializedTests(PostgresFixture):
             self.assertEqual(page["range_sha256"],expected)
             v.accept(page)
             # A newer import does not alter the pinned historical range.
-            both(proposal("02/01/2026, 10:00 - Ana: posterior",3,"later"))
+            both(proposal("02/01/2026, 10:00 - Ana: posterior",3,"later",date_order="dmy"))
             with self.assertRaises(ValueError):
                 self.store.delta_page(CID,0,None,v.after,1)
             while not v.final:

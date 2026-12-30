@@ -20,11 +20,11 @@ CID = "12345678-1234-5678-1234-567812345678"
 OTHER = "87654321-4321-8765-4321-876543218765"
 
 
-def proposal(text, base=0, request_key="import-1"):
+def proposal(text, base=0, request_key="import-1", *, date_order=None):
     return {"kind": "import", "base": base, "request_key": request_key,
             "source_sha256": sha256(text.encode()).hexdigest(),
             "projection": PARSER_PROJECTION,
-            "observations": [asdict(row) for row in parse_observations(text)]}
+            "observations": [asdict(row) for row in parse_observations(text, date_order=date_order)]}
 
 
 A = "01/01/2026, 10:00 - Ana: Primeiro\n01/01/2026, 10:01 - Bia: Repetido\n01/01/2026, 10:01 - Bia: Repetido"
