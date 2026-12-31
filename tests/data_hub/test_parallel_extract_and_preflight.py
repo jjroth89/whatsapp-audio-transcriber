@@ -16,6 +16,7 @@ from tests.data_hub.test_native_extraction import key as extraction_key, native_
 from whatsapp_transcriber import hardware
 from whatsapp_transcriber.data_hub.client import prepare
 from whatsapp_transcriber.data_hub.local_extract import (
+    NativeProcessors,
     _is_fatal_extraction_error,
     process_pending,
 )
@@ -220,6 +221,60 @@ class ParallelProcessPendingTests(unittest.TestCase):
             procs = _ParallelFakeProcessors(delay_s=0.01, stt_workers=2)
             counts = process_pending(client, pending, media, stage, procs)
             self.assertEqual((counts["computed"], counts["cache_hits"], counts["success"]), (1, 1, 2))
+
+
+class SemanticCacheKeyStabilityTests(unittest.TestCase):
+    def test_stt_cache_key_ignores_runtime_tuning_and_patch_upgrades(self):
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td) / "model"
+            model_dir.mkdir()
+            (model_dir / "model.bin").write_bytes(b"synthetic-weights")
+            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+
+            row = {
+                "attachment_filename": "PTT-01.opus",
+                "attachment_type": "audio",
+                "attachment_sha256": "a" * 64,
+            }
+            gpu_3090 = hardware.HardwareProfile("cuda", "float16", "Synthetic 24G", 24576, True, 1, "gpu")
+            cpu_prof = hardware.HardwareProfile("cpu", "int8", None, None, False, 0, "cpu")
+
+            p1 = NativeProcessors(model_dir=model_dir, device="cuda", compute_type="float16", batch_size=8, beam_size=5, language="pt")
+            p2 = NativeProcessors(model_dir=model_dir, device="cpu", compute_type="int8", batch_size=16, beam_size=5, language="pt")
+            p3 = NativeProcessors(model_dir=model_dir, device="cuda", compute_type="float16", batch_size=16, beam_size=3, language="pt")
+
+            with patch("whatsapp_transcriber.hardware.detect_hardware", return_value=gpu_3090), \
+                 patch("whatsapp_transcriber.data_hub.local_extract.version", return_value="1.2.1"):
+                k1 = p1.key_for(CID, row)
+
+            with patch("whatsapp_transcriber.hardware.detect_hardware", return_value=cpu_prof), \
+                 patch("whatsapp_transcriber.data_hub.local_extract.version", return_value="1.2.9"):
+                k2 = p2.key_for(CID, row)
+
+            with patch("whatsapp_transcriber.hardware.detect_hardware", return_value=gpu_3090), \
+                 patch("whatsapp_transcriber.data_hub.local_extract.version", return_value="1.2.1"):
+                k3 = p3.key_for(CID, row)
+
+            # Hardware, batch_size, compute_type, and patch versions must NOT bust the cache.
+            self.assertEqual(k1, k2)
+            self.assertEqual(k1["engine_version"], "1.x")
+            # Semantic inference changes (beam_size) MUST produce a distinct settings_sha256.
+            self.assertNotEqual(k1["settings_sha256"], k3["settings_sha256"])
+
+    def test_ocr_cache_key_ignores_patch_upgrades(self):
+        row = {
+            "attachment_filename": "Doc.pdf",
+            "attachment_type": "document",
+            "attachment_sha256": "b" * 64,
+        }
+        p1 = NativeProcessors(ocr=True)
+        p2 = NativeProcessors(ocr=True)
+        with patch("whatsapp_transcriber.data_hub.local_extract.version", return_value="1.4.0"):
+            k1 = p1.key_for(CID, row)
+        with patch("whatsapp_transcriber.data_hub.local_extract.version", return_value="1.4.9"):
+            k2 = p2.key_for(CID, row)
+        self.assertEqual(k1, k2)
+        self.assertEqual(k1["engine_version"], "1.x")
 
 
 if __name__ == "__main__":

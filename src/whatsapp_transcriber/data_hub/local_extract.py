@@ -72,6 +72,13 @@ def model_fingerprint(directory):
     return digest(files)
 
 
+def _major_version_label(pkg_name: str) -> str:
+    """Return a coarse major-version label (e.g. '1.x') so patch upgrades don't bust cache."""
+    raw = version(pkg_name).strip()
+    major = raw.split(".", 1)[0]
+    return f"{major}.x" if major else "unknown"
+
+
 class NativeProcessors:
     def __init__(self, *, model_dir=None, ocr=False, device="cuda", compute_type="float16",
                  batch_size=None, beam_size=5, language="pt", prompt="",
@@ -87,7 +94,10 @@ class NativeProcessors:
         self._requested_stt_workers = stt_workers
         self._requested_ocr_workers = ocr_workers
         self._stt_config = None
+        self._stt_effective_batch = None
+        self._stt_engine_version = None
         self._ocr_config = None
+        self._ocr_engine_version = None
         self._transcriber = None
         self._ocr_engine = None
         self._stt_lock = threading.Lock()
@@ -115,17 +125,15 @@ class NativeProcessors:
         with self._stt_lock:
             if self._stt_config is None:
                 from whatsapp_transcriber.hardware import detect_hardware, recommended_batch_size
-                from whatsapp_transcriber import __version__
                 profile = detect_hardware(self.device, self.compute_type)
                 fingerprint = model_fingerprint(self.model_dir)
-                effective_batch = recommended_batch_size(profile, self.batch_size)
+                self._stt_effective_batch = recommended_batch_size(profile, self.batch_size)
+                self._stt_engine_version = _major_version_label("faster-whisper")
+                # Only semantic inference parameters belong in the cache key so
+                # hardware/batch tuning, wat_version bumps, and package patch
+                # upgrades do not invalidate previously verified transcripts.
                 settings = {
-                    "wat_version": __version__,
-                    "policy": "local_whisper_native_r1",
-                    "packages": {p: version(p) for p in ("faster-whisper", "ctranslate2", "av", "tokenizers")},
-                    "device": profile.device,
-                    "compute_type": profile.compute_type,
-                    "batch_size": effective_batch,
+                    "policy": "local_whisper_native_r2",
                     "beam_size": self.beam_size,
                     "language": self.language,
                     "prompt_sha256": sha256(self.prompt.encode("utf-8")).hexdigest(),
@@ -139,12 +147,10 @@ class NativeProcessors:
     def _ocr(self):
         with self._ocr_lock:
             if self._ocr_config is None:
-                from whatsapp_transcriber import __version__
                 from whatsapp_transcriber.ocr import MAX_DOCUMENT_BYTES, MAX_PAGES, MAX_TEXT_CHARS, PDF_RENDER_SCALE
+                self._ocr_engine_version = _major_version_label("rapidocr-onnxruntime")
                 self._ocr_config = {
-                    "wat_version": __version__,
-                    "policy": "native_pdf_rapidocr_r1",
-                    "packages": {p: version(p) for p in ("pypdf", "pypdfium2", "rapidocr-onnxruntime", "onnxruntime", "numpy", "Pillow")},
+                    "policy": "native_pdf_rapidocr_r2",
                     "max_bytes": MAX_DOCUMENT_BYTES,
                     "max_pages": MAX_PAGES,
                     "max_aggregate_chars": MAX_TEXT_CHARS,
@@ -157,7 +163,7 @@ class NativeProcessors:
             if self._transcriber is None:
                 from whatsapp_transcriber.backends.local_whisper import LocalWhisperTranscriber
                 from whatsapp_transcriber.hardware import recommended_stt_workers, verify_cuda_runtime
-                profile, _, settings = self._stt_config if self._stt_config is not None else self._stt()
+                profile, _, _ = self._stt_config if self._stt_config is not None else self._stt()
                 if profile.is_gpu:
                     verify_cuda_runtime()
                 workers = recommended_stt_workers(profile, self._requested_stt_workers)
@@ -167,7 +173,7 @@ class NativeProcessors:
                     model_name=str(self.model_dir),
                     device=profile.device,
                     compute_type=profile.compute_type,
-                    batch_size=settings["batch_size"],
+                    batch_size=self._stt_effective_batch,
                     beam_size=self.beam_size,
                     num_workers=workers,
                 )
@@ -193,14 +199,14 @@ class NativeProcessors:
             _, fingerprint, settings = self._stt()
             return asdict(ExtractionKey.make(
                 cid, row["attachment_sha256"], "stt",
-                "faster-whisper", settings["packages"]["faster-whisper"], fingerprint,
+                "faster-whisper", self._stt_engine_version, fingerprint,
                 self.language, settings,
             ))
         if self.ocr and suffix in OCR_EXTENSIONS and row["attachment_type"] in ("document", "image"):
             settings = {**self._ocr(), "format": suffix}
             return asdict(ExtractionKey.make(
                 cid, row["attachment_sha256"], "ocr",
-                "pypdf-rapidocr", settings["packages"]["rapidocr-onnxruntime"],
+                "pypdf-rapidocr", self._ocr_engine_version,
                 "bundled-default-models", "auto", settings,
             ))
         return None
