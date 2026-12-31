@@ -314,7 +314,9 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
     media_dir = output_dir / "media"
     media_mode = _resolve_media_mode(args)
-    is_zip_input = input_path.is_file() and input_path.suffix.lower() == ".zip"
+    is_zip_input = input_path.is_file() and (
+        input_path.suffix.lower() == ".zip" or zipfile.is_zipfile(input_path)
+    )
 
     chat_title = extract_chat_title(input_path.name)
     available_in_source = None
